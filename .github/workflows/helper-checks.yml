@@ -9,7 +9,7 @@ on:
         description: Exact reviewed justelson/zyra commit
       suite:
         type: choice
-        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded, shards, isolation, controls, witness, profiles, cold, phase, closing, overlap, fullclose, ack]
+        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded, shards, isolation, controls, witness, profiles, cold, phase, closing, overlap, fullclose, ack, layout]
         required: true
         description: Validation group
 permissions:
@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   check:
-    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded","shards","isolation","controls","witness","profiles","cold","phase","closing","overlap","fullclose","ack"]'), inputs.suite)
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded","shards","isolation","controls","witness","profiles","cold","phase","closing","overlap","fullclose","ack","layout"]'), inputs.suite)
     strategy:
       fail-fast: false
       matrix:
@@ -1066,6 +1066,478 @@ jobs:
           if(failures)process.exitCode=1
           NODE
           git diff --exit-code
+
+  layout:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'layout'
+    name: Offline report responsive smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Test synthetic comparisons without a project checkout
+        shell: bash
+        run: |
+          cat > fixture.html <<'END_PAGE'
+          <!DOCTYPE html>
+
+          <html lang="en"><head><meta charset="utf-8"/><meta content="width=device-width,initial-scale=1" name="viewport"/>
+          <meta content="dark" name="color-scheme"/><meta content="no-referrer" name="referrer"/>
+          <meta content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'" http-equiv="Content-Security-Policy"/>
+          <title>Offline report · generated example</title><style>*{box-sizing:border-box}
+          :root{color-scheme:dark;--ink:#ecf2f6;--dim:#a2b2c2;--muted:#8b9dad;--rule:#26323d;--bg:#0a0e13;--surface:#111820;--before:#8194a6;--up:#5bdbc2;--down:#ff8973;--watch:#f3c565;--mono:'Cascadia Mono',Consolas,'Liberation Mono',monospace}
+          html{scroll-behavior:smooth;scroll-padding-top:24px}
+          body{margin:0;background:var(--bg);color:var(--ink);font:15.5px/1.56 'Segoe UI Variable Text','Segoe UI',system-ui,sans-serif;font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
+          body,button,select,input{font-family:'Segoe UI Variable Text','Segoe UI',system-ui,sans-serif}
+          a{color:var(--up);text-decoration:none;text-underline-offset:3px}a:hover{text-decoration:underline}
+          .grid{max-width:1300px;display:grid;grid-template-columns:198px minmax(0,936px);align-items:start;gap:clamp(32px,5.7vw,94px);margin:auto;padding:0 36px}
+          aside{position:sticky;top:0;padding-top:48px;min-height:100vh;border-right:1px solid var(--rule);max-height:100vh;overflow:auto;padding-right:22px}
+          .logo{display:flex;align-items:center;gap:11px;font-weight:670;letter-spacing:-.5px;font-size:22px;color:var(--ink)}
+          .logo svg{width:30px;height:30px;stroke:var(--up);fill:none;stroke-width:2.7;stroke-linecap:round;stroke-linejoin:round}
+          nav{display:flex;flex-direction:column;gap:4px;margin:40px 0}
+          nav a{padding:8px 0 8px 10px;color:var(--dim);font-size:14px;border-left:2px solid transparent}
+          nav a.sel,nav a:hover{color:var(--ink);border-color:var(--up);text-decoration:none}
+          nav span,.kicker,.micro,code,.num,.pill{font-family:var(--mono)}
+          nav span{font-size:11px;margin-right:10px;color:var(--muted)}
+          aside small{display:block;color:var(--muted);font-size:12px;line-height:1.8}
+          main{min-width:0;padding-bottom:60px}
+          header{padding:53px 0 0}
+          section{margin-top:55px;border-top:1px solid var(--rule);padding-top:32px}
+          .kicker,.micro{color:var(--muted);font-size:12px;letter-spacing:.05em}
+          .kicker{color:var(--up);font-size:12.5px;text-transform:uppercase;letter-spacing:.11em}
+          h1,h2,h3,p,figure{margin:0}
+          h1{font-size:clamp(37px,4.3vw,61px);font-weight:660;letter-spacing:-.047em;line-height:1.08;margin:19px 0 18px;text-wrap:balance;max-width:840px}
+          h2{font-size:clamp(26px,3vw,35px);font-weight:630;line-height:1.17;letter-spacing:-.035em;margin:9px 0 13px}
+          h3{font-size:19px;line-height:1.35;font-weight:610;letter-spacing:-.016em;margin:26px 0 10px}
+          p{max-width:80ch;color:#bcc9d5;margin:9px 0 15px;text-wrap:pretty}
+          p.lead{font-size:18px;max-width:70ch;line-height:1.52}
+          strong{font-weight:620;color:var(--ink)}
+          @supports(text-wrap:balance){h2,h3{text-wrap:balance}}
+          .outcomes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));padding:24px 0 10px;gap:18px}
+          .outcomes div{border-left:1px solid var(--rule);padding-left:20px}
+          .outcomes div:first-child{border:0;padding-left:0}
+          .outcomes b{display:block;font:600 clamp(27px,3.2vw,41px)/1.4 'Segoe UI',sans-serif;letter-spacing:-.04em;color:var(--ink)}
+          .outcomes em{font-size:14px;letter-spacing:0;color:var(--up);font-style:normal}
+          .outcomes small,.note,figcaption,small{font-size:13.5px;color:var(--dim);line-height:1.55}
+          .status{display:flex;align-items:center;justify-content:space-between;gap:10px 18px;flex-wrap:wrap;border-bottom:1px solid var(--rule);padding:16px 0;font-size:13px;color:var(--dim)}
+          .tiny,.sub{font-size:12px;color:var(--muted)}
+          .legend,.actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+          .legend{font-size:13px;color:var(--dim);margin-bottom:13px}
+          .dot{width:8px;height:8px;border-radius:50%;display:inline-block;margin-right:6px;background:currentColor;vertical-align:1px}
+          .before{color:var(--before)}.good{color:var(--up)}.bad{color:var(--down)}.watch{color:var(--watch)}
+          .actions{justify-content:space-between;margin:19px 0 10px;gap:10px}
+          .toggle{display:flex;gap:3px;padding:3px;border:1px solid var(--rule);border-radius:9px;flex-wrap:wrap}
+          button,select,input{background:var(--surface);border:1px solid #334454;border-radius:7px;padding:9px 13px;color:var(--ink);font-size:14px;min-height:38px;max-width:100%;font-weight:500}
+          button,select,summary{cursor:pointer}
+          button:hover,select:hover,summary:hover{color:var(--up)}
+          .toggle button{border:0;background:transparent;padding:6px 12px;min-height:30px;color:var(--dim)}
+          .toggle button[aria-pressed=true]{background:#25443e;color:#affced}
+          :focus-visible{outline:2px solid var(--up);outline-offset:4px}
+          input{flex:1;min-width:170px;background:var(--bg)}
+          input::placeholder{color:var(--muted)}
+          .chart{margin:12px 0 24px}
+          .row{display:grid;grid-template-columns:minmax(164px,1.1fr) minmax(185px,2.25fr) minmax(87px,.55fr);gap:20px;align-items:center;padding:18px 0;border-top:1px solid var(--rule)}
+          .name{font-weight:580;font-size:15px;line-height:1.42}
+          .name small{display:block;margin-top:3px;font-weight:400;font-size:13px}
+          .lines{display:grid;gap:6px}
+          .lines div{display:grid;grid-template-columns:minmax(20px,1fr) 84px;align-items:center;gap:10px;line-height:1.1}
+          .lines span{font:13px/1.25 var(--mono);text-align:right}
+          .lines i{display:block;position:relative;height:9px;background:#19232d;border-radius:2px;overflow:hidden}
+          .lines b{display:block;height:100%;border-radius:2px;background:currentColor;transition:width .22s ease}
+          .change{font:550 17px/1.3 var(--mono);text-align:right;letter-spacing:-.035em}
+          .change small{font-weight:400;letter-spacing:0;font:11.5px/1.5 var(--mono);display:block;margin-top:2px}
+          .label{font-size:14px;font-weight:610;margin:19px 0 7px;letter-spacing:.006em}
+          .callout{margin:18px 0 22px;padding:12px 16px;border-left:3px solid var(--watch);background:#1d1b15;font-size:14px;color:#e2d4b3}
+          .panel{margin:22px 0 16px;padding:20px 22px;background:var(--surface);border:1px solid var(--rule);border-radius:11px}
+          .panel h3{margin:0 0 9px}.panel p:last-child{margin-bottom:0}
+          .table{overflow:auto;margin:13px 0 23px}
+          table{border-collapse:collapse;width:100%;font-size:14px}
+          td,th{padding:10px 11px;text-align:left;vertical-align:top;border-bottom:1px solid var(--rule)}
+          td{color:#bdcad4}th{color:var(--dim);font-size:12.5px;text-transform:uppercase;letter-spacing:.045em;font-weight:550;white-space:nowrap}
+          th:first-child,td:first-child{padding-left:0}th:last-child,td:last-child{padding-right:0}
+          .num,td[data-num]{text-align:right;white-space:nowrap;font-family:var(--mono);font-size:13px}
+          td a{white-space:nowrap}
+          details{border-top:1px solid var(--rule)}
+          summary{list-style:none;display:flex;align-items:baseline;padding:15px 0;gap:13px;line-height:1.45;font-weight:560}
+          summary::-webkit-details-marker{display:none}
+          summary:before{content:'+';color:var(--dim);font:17px/1 var(--mono);width:13px}
+          details[open]>summary:before{content:'−';color:var(--up)}
+          details[open]>summary{color:var(--up)}
+          details p,details small{max-width:84ch}
+          .details{padding:0 8px 15px 26px}
+          summary .grow{flex:1}
+          .kpi{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+          .pill{font-size:11.5px;border:1px solid var(--rule);border-radius:5px;padding:2px 6px;white-space:nowrap}
+          .prlist .pill{min-width:72px;text-align:center}
+          .prlist .id{font:13px/1 var(--mono);color:var(--muted);min-width:34px}
+          .prlist .grow{font-size:15px}
+          .prlist small{display:block}
+          .prlist summary{align-items:center}
+          .prlist .details{border-left:1px solid #28403f;margin:0 0 15px 7px;padding:0 0 7px 19px;max-width:90ch}
+          .prlist .details>div{display:flex;gap:15px;flex-wrap:wrap;margin-bottom:10px}
+          pre{white-space:pre-wrap;word-break:break-word;font:13px/1.6 var(--mono);padding:10px 14px;background:var(--surface);border-radius:7px}
+          [hidden]{display:none!important}
+          figure img{display:block;max-width:100%;height:auto;border-radius:9px;border:1px solid #314252;margin:13px auto}
+          figure{margin:15px auto}
+          figure svg{width:100%;height:auto;display:block}
+          #runs select{flex:1}
+          #dist{min-height:130px}
+          #dist text{font:12px var(--mono);fill:var(--dim)}
+          code{font-size:.9em;overflow-wrap:anywhere}
+          footer{margin-top:40px;padding-top:23px;color:var(--muted);border-top:1px solid var(--rule)}
+          #sources li{padding:3px 0}
+          @media(max-width:980px){
+          .grid{display:block;padding:0 25px}
+          aside{position:relative;min-height:0;display:flex;align-items:center;gap:23px;padding:17px 0;overflow:visible;border:0;border-bottom:1px solid var(--rule)}
+          aside small{display:none}nav{margin:0;flex-direction:row;overflow:auto;white-space:nowrap;flex:1;gap:12px}nav a{padding:6px 0;border:0}nav span{display:none}header{padding-top:34px}
+          }
+          @media(max-width:630px){
+          .grid{padding:0 17px}aside{gap:18px}.logo{font-size:18px}.logo svg{width:24px}.kicker{font-size:11px}p.lead{font-size:16px}
+          .outcomes{grid-template-columns:1fr;gap:0;padding:10px 0}.outcomes div,.outcomes div:first-child{display:grid;grid-template-columns:1fr 1fr;border:0;border-top:1px solid var(--rule);align-items:center;padding:12px 0}.outcomes div b{grid-column:2;grid-row:1/3;text-align:right}.outcomes em{display:block}
+          section{margin-top:32px}.panel{padding:16px}.row{grid-template-columns:minmax(0,1fr) auto;gap:12px}.lines{grid-column:1/-1;grid-row:2}.name{font-size:16px}
+          .prlist summary{display:grid;grid-template-columns:12px 34px max-content minmax(0,1fr);gap:8px}.prlist summary .grow{grid-column:3/-1}.prlist summary .pill{grid-row:2;grid-column:3;justify-self:start}.prlist summary .pill:last-child{grid-column:4}.toggle button{padding:5px 10px}select{min-width:0}
+          .prlist .pill{font-size:10.5px;padding-inline:5px;min-width:0}
+          button:disabled{opacity:.55;cursor:default}
+          td,th{font-size:13px}#dist{min-height:80px}#dist text{font-size:19px}
+          }
+          @media(prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}
+          @media print{aside,.actions,.toggle,button{display:none}.grid{display:block;padding:0}body{print-color-adjust:exact}.row,.panel,details{break-inside:avoid}section{margin-top:20px}}
+          </style></head>
+          <body><div class="grid"><aside>
+          <a class="logo" href="#overview"><svg aria-hidden="true" viewbox="0 0 32 32"><path d="M4 7H27L6 25H28M6 17H25"></path></svg>Zyra</a>
+          <nav aria-label="Sections"><a href="#overview"><span>01</span>Overview</a><a href="#composer"><span>02</span>Composer</a><a href="#tail"><span>03</span>Slow visits</a><a href="#pairs"><span>04</span>Direct comparisons</a><a href="#render"><span>05</span>Screens</a><a href="#storage"><span>06</span>Runtime</a><a href="#trust"><span>07</span>Reliability</a><a href="#ci"><span>08</span>Builds</a><a href="#audit"><span>09</span>Code review</a><a href="#backlog"><span>10</span>Backlog</a><a href="#changes"><span>11</span>Ranked changes</a><a href="#method"><span>12</span>Method</a></nav>
+          <small>Zyra test</small><small>Zyra test</small><small>Zyra test</small>
+          </aside><main>
+          <header id="overview"><div class="kicker">Zyra Desktop / Performance review</div>
+          <h1>How soon is the chat ready?</h1>
+          <p class="lead">The saved model, speed, thinking level and permissions appeared 113 ms earlier at startup. The latest saved reply appeared 89 ms earlier.</p>
+          <div class="outcomes"><div><small>Startup · ms</small><b>124 → 98</b><em>26.0 ms earlier</em></div><div><small>First switch · ms</small><b>124 → 98</b><em>26.0 ms earlier</em></div><div><small>Revisit · ms</small><b>124 → 98</b><em>26.0 ms earlier</em></div></div>
+          <p class="note">Synthetic demonstration. Median time until all four controls are visible and correct.</p>
+          <div class="status"><span>3 demonstration changes</span><span>0.8.5 candidate · No installation</span></div>
+          <noscript>This local report needs JavaScript for charts and filters. The change list, test notes and link tables remain available below.</noscript>
+
+          </header>
+          <section id="composer"><div class="kicker">02 / Composer</div><h2>One click, two clocks</h2>
+          <p>Choose a comparison and a statistic. Startup begins at renderer navigation. Switches begin just before a sidebar click. A reply is the latest saved message fully in view. These measurements exclude the time a provider takes to generate new text.</p>
+          <div class="actions" id="runs"><select aria-label="Comparison" id="study"><option value="1">Initial comparison</option><option value="2">Release candidate on Windows</option></select><div aria-label="Choose a statistic" class="toggle" role="group"><button data-mode="0" type="button">Median</button><button data-mode="1" type="button">p95</button><button data-mode="2" type="button">Worst</button></div></div>
+          <p class="note"><span id="trialnote"></span> <a href="#overview" id="trialurl" rel="noreferrer" target="_blank">Run for <code id="runref"></code> ↗</a></p>
+          <div class="legend"><span><i class="dot before"></i>Dev.124</span><span><i class="dot good"></i>Lower</span><span><i class="dot bad"></i>Higher</span></div><h3>Correct saved controls</h3><div class="chart" id="controls"></div>
+          <h3>Latest saved reply</h3><div class="chart" id="reply"></div>
+          <div class="panel" id="settingsPanel"><h3>When each setting was right</h3>
+          <div class="actions"><select aria-label="Setting visit type" id="fieldPhase"><option value="first">All first visits</option><option value="firstclick">First click after opening Zyra</option><option value="later">Other first visits</option><option value="restore">Startup</option><option value="repeat">Revisits</option><option value="large">First visits with a 2 MiB result</option><option value="small">First visits without a large result</option></select></div>
+          <div class="chart" id="fieldBars"></div><p id="fieldSummary"></p><p class="note" id="fieldExtra"></p>
+          <p class="note">Each setting has its own first correct frame. The combined time requires all four at once, with no loading indicator. These numbers describe overlapping events. Standard speed means the right model is visible and its speed badge is absent.</p>
+          </div>
+          <div class="panel"><h3>How certain is the difference?</h3>
+          <p class="note" id="variation"></p><div class="table"><table><thead><tr><th>Action</th><th class="num">Controls</th><th class="num">Reply</th></tr></thead><tbody id="uncertainty"></tbody></table></div>
+          <p aria-live="polite" class="note" id="checks"></p><p class="note">“Wrong” counts a mismatched full set after selection. The field chart counts partial mismatches separately. “Lost” means that a correct configuration disappeared or changed during observation. An incomplete frame means that at least one control was missing. Only later comparisons counted the visible loading indicator directly.</p></div>
+          </section>
+          <section id="tail"><div class="kicker">03 / Slow visits</div><h2>The slowest runs still matter</h2>
+          <div class="actions"><select aria-label="Metric to plot" id="scatter"><option value="first_controls">First switch · Controls</option><option value="first_reply">First switch · Reply</option><option value="restore_controls">Startup · Controls</option><option value="restore_reply">Startup · Reply</option><option value="repeat_controls">Revisit · Controls</option><option value="repeat_reply">Revisit · Reply</option></select>
+          <div class="legend"><span><i class="dot before"></i>Dev.124</span><span><i class="dot good"></i>Candidate</span></div></div>
+          <figure><div id="dist"></div><figcaption id="distinfo"></figcaption></figure>
+
+
+
+          </section>
+          <section id="pairs"></section>
+          <section id="render"><div class="kicker">05 / Screens</div><h2>What the test actually saw</h2>
+          <p>The controller looked for the selected row, each expected label, the speed indicator, the absence of the loading placeholder and the complete final message inside the viewport. The screenshots below are rendered by the Windows build with synthetic chat content.</p>
+          <div class="actions"><div aria-label="Choose a window size" class="toggle" role="group"><button data-width="1240" type="button">1240 × 820</button><button data-width="930" type="button">930 × 720</button></div></div><div id="screens">
+          <figure data-screen="1240"></figure>
+          <figure data-screen="930"></figure>
+          </div></section>
+          <section id="storage"><div class="chart" id="otherwins"></div></section>
+          <section id="trust"></section>
+          <section id="ci"></section>
+          <section id="audit"></section>
+          <section id="backlog"></section>
+          <section id="changes"><div class="kicker">11 / Ranked changes</div><h2>3 changes, ranked</h2>
+          <p>Sorted by expected impact, then by lower review risk. Impact weighs frequency, time saved and the consequence of a failure. Risk reflects the blast radius if the change is wrong. A high-impact reliability fix may have no measurable speed benefit.</p>
+          <p class="note">Open any entry to see its evidence, trade-offs, tests, GitHub link and required parent. The quick check belongs to that exact pull request revision. Separate combined runs above cover interactions.</p>
+          <div class="actions"><input aria-label="Search changes" id="query" placeholder="Search a change or PR number" type="search"/><select aria-label="Area" id="area"><option value="">All areas</option><option value="Composer and navigation">Composer and navigation</option><option value="History and sync">History and sync</option><option value="Startup and search">Startup and search</option><option value="Tools and permissions">Tools and permissions</option><option value="Usage and privacy">Usage and privacy</option><option value="Android">Android</option><option value="Tests and CI">Tests and CI</option></select><select aria-label="Risk" id="risk"><option value="">All risks</option><option value="Low">Low risk</option><option value="Medium">Medium risk</option><option value="High">High risk</option></select><button id="clear" type="button">Reset</button></div>
+          <div class="actions"><span id="count" role="status"></span><button id="expand" type="button">Expand all</button></div><div class="prlist">
+
+
+
+
+
+
+
+
+
+
+
+
+          <details data-area="Composer and navigation" data-risk="Low" id="pr95"><summary><span class="id">#95</span><span class="grow">Render ready chat modules without waiting for a second suspense retry</span><span class="pill good">High impact</span><span class="pill watch">Medium risk</span></summary>
+          <div class="details">A synthetic history was written and opened again. The ordered entries match the saved state.</div></details>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+          <details data-area="History and sync" data-risk="Medium" id="pr128"><summary><span class="id">#128</span><span class="grow">Keep distinct user turns when old numeric message IDs coincide</span><span class="pill good">High impact</span><span class="pill watch">Medium risk</span></summary>
+          <div class="details">A synthetic history was written and opened again. The ordered entries match the saved state.</div></details>
+
+          <details data-area="History and sync" data-risk="Medium" id="pr130"><summary><span class="id">#130</span><span class="grow">Finish partial voice saves before replacing the last valid database</span><span class="pill good">High impact</span><span class="pill watch">Medium risk</span></summary>
+          <div class="details">A synthetic history was written and opened again. The ordered entries match the saved state.</div></details>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+          </div><p hidden="" id="noresults">No changes matched. Try a broader search.</p></section>
+          <section id="method"></section></main></div>
+          <script type="application/json" id="evidence">{"main": 2, "studies": {"1": {"note": "Illustrative results only. Timings shown here are synthetic.", "sha": "demo-1", "run": 1, "quality": "Example data", "stats": {"restore_controls": {"base": [91.2, 110.5, 130.5], "trial": [65.2, 97.2, 134.9], "delta": [-26, -13.3, 4.4], "median_interval": [-31, -13], "p95_interval": [-14, -4]}, "restore_reply": {"base": [91.2, 110.5, 130.5], "trial": [65.2, 97.2, 134.9], "delta": [-26, -13.3, 4.4], "median_interval": [-31, -13], "p95_interval": [-14, -4]}, "first_controls": {"base": [91.2, 110.5, 130.5], "trial": [65.2, 97.2, 134.9], "delta": [-26, -13.3, 4.4], "median_interval": [-31, -13], "p95_interval": [-14, -4]}, "first_reply": {"base": [91.2, 110.5, 130.5], "trial": [65.2, 97.2, 134.9], "delta": [-26, -13.3, 4.4], "median_interval": [-31, -13], "p95_interval": [-14, -4]}, "repeat_controls": {"base": [91.2, 110.5, 130.5], "trial": [65.2, 97.2, 134.9], "delta": [-26, -13.3, 4.4], "median_interval": [-31, -13], "p95_interval": [-14, -4]}, "repeat_reply": {"base": [91.2, 110.5, 130.5], "trial": [65.2, 97.2, 134.9], "delta": [-26, -13.3, 4.4], "median_interval": [-31, -13], "p95_interval": [-14, -4]}}, "raw": [{"name": "base", "visits": [[0, 50, 110], [1, 52, 111], [2, 54, 112], [3, 56, 113], [4, 58, 114], [5, 60, 115], [6, 62, 116], [7, 64, 117], [8, 66, 118], [9, 68, 119], [10, 70, 120], [11, 72, 121], [12, 74, 122], [13, 76, 123], [14, 78, 124]]}, {"name": "base", "visits": [[0, 50, 111], [1, 52, 112], [2, 54, 113], [3, 56, 114], [4, 58, 115], [5, 60, 116], [6, 62, 117], [7, 64, 118], [8, 66, 119], [9, 68, 120], [10, 70, 121], [11, 72, 122], [12, 74, 123], [13, 76, 124], [14, 78, 125]]}, {"name": "trial", "visits": [[0, 50, 110], [1, 52, 111], [2, 54, 112], [3, 56, 113], [4, 58, 114], [5, 60, 115], [6, 62, 116], [7, 64, 117], [8, 66, 118], [9, 68, 119], [10, 70, 120], [11, 72, 121], [12, 74, 122], [13, 76, 123], [14, 78, 124]]}, {"name": "trial", "visits": [[0, 50, 111], [1, 52, 112], [2, 54, 113], [3, 56, 114], [4, 58, 115], [5, 60, 116], [6, 62, 117], [7, 64, 118], [8, 66, 119], [9, 68, 120], [10, 70, 121], [11, 72, 122], [12, 74, 123], [13, 76, 124], [14, 78, 125]]}]}, "2": {"note": "Illustrative results only. Timings shown here are synthetic.", "sha": "demo-2", "run": 2, "quality": "Example data", "stats": {"restore_controls": {"base": [91.2, 110.5, 130.5], "trial": [65.2, 97.2, 134.9], "delta": [-26, -13.3, 4.4], "median_interval": [-31, -13], "p95_interval": [-14, -4]}, "restore_reply": {"base": [91.2, 110.5, 130.5], "trial": [65.2, 97.2, 134.9], "delta": [-26, -13.3, 4.4], "median_interval": [-31, -13], "p95_interval": [-14, -4]}, "first_controls": {"base": [91.2, 110.5, 130.5], "trial": [65.2, 97.2, 134.9], "delta": [-26, -13.3, 4.4], "median_interval": [-31, -13], "p95_interval": [-14, -4]}, "first_reply": {"base": [91.2, 110.5, 130.5], "trial": [65.2, 97.2, 134.9], "delta": [-26, -13.3, 4.4], "median_interval": [-31, -13], "p95_interval": [-14, -4]}, "repeat_controls": {"base": [91.2, 110.5, 130.5], "trial": [65.2, 97.2, 134.9], "delta": [-26, -13.3, 4.4], "median_interval": [-31, -13], "p95_interval": [-14, -4]}, "repeat_reply": {"base": [91.2, 110.5, 130.5], "trial": [65.2, 97.2, 134.9], "delta": [-26, -13.3, 4.4], "median_interval": [-31, -13], "p95_interval": [-14, -4]}}, "raw": [{"name": "base", "visits": [[0, 50, 110], [1, 52, 111], [2, 54, 112], [3, 56, 113], [4, 58, 114], [5, 60, 115], [6, 62, 116], [7, 64, 117], [8, 66, 118], [9, 68, 119], [10, 70, 120], [11, 72, 121], [12, 74, 122], [13, 76, 123], [14, 78, 124]]}, {"name": "base", "visits": [[0, 50, 111], [1, 52, 112], [2, 54, 113], [3, 56, 114], [4, 58, 115], [5, 60, 116], [6, 62, 117], [7, 64, 118], [8, 66, 119], [9, 68, 120], [10, 70, 121], [11, 72, 122], [12, 74, 123], [13, 76, 124], [14, 78, 125]]}, {"name": "trial", "visits": [[0, 50, 110], [1, 52, 111], [2, 54, 112], [3, 56, 113], [4, 58, 114], [5, 60, 115], [6, 62, 116], [7, 64, 117], [8, 66, 118], [9, 68, 119], [10, 70, 120], [11, 72, 121], [12, 74, 122], [13, 76, 123], [14, 78, 124]]}, {"name": "trial", "visits": [[0, 50, 111], [1, 52, 112], [2, 54, 113], [3, 56, 114], [4, 58, 115], [5, 60, 116], [6, 62, 117], [7, 64, 118], [8, 66, 119], [9, 68, 120], [10, 70, 121], [11, 72, 122], [12, 74, 123], [13, 76, 124], [14, 78, 125]]}], "fields": {"first": {"base": {"n": 20, "has": 0, "partial": 0, "lost": 0, "minHeld": 650, "route": [91.2, 110.5, 130.5], "model": [91.2, 110.5, 130.5], "speed": [91.2, 110.5, 130.5], "thinking": [91.2, 110.5, 130.5], "permission": [91.2, 110.5, 130.5], "controls": [91.2, 110.5, 130.5], "reply": [91.2, 110.5, 130.5], "after_selection": [91.2, 110.5, 130.5]}, "trial": {"n": 20, "has": 0, "partial": 0, "lost": 0, "minHeld": 650, "route": [65.2, 97.2, 134.9], "model": [65.2, 97.2, 134.9], "speed": [65.2, 97.2, 134.9], "thinking": [65.2, 97.2, 134.9], "permission": [65.2, 97.2, 134.9], "controls": [65.2, 97.2, 134.9], "reply": [65.2, 97.2, 134.9], "after_selection": [65.2, 97.2, 134.9]}}, "firstclick": {"base": {"n": 20, "has": 0, "partial": 0, "lost": 0, "minHeld": 650, "route": [91.2, 110.5, 130.5], "model": [91.2, 110.5, 130.5], "speed": [91.2, 110.5, 130.5], "thinking": [91.2, 110.5, 130.5], "permission": [91.2, 110.5, 130.5], "controls": [91.2, 110.5, 130.5], "reply": [91.2, 110.5, 130.5], "after_selection": [91.2, 110.5, 130.5]}, "trial": {"n": 20, "has": 0, "partial": 0, "lost": 0, "minHeld": 650, "route": [65.2, 97.2, 134.9], "model": [65.2, 97.2, 134.9], "speed": [65.2, 97.2, 134.9], "thinking": [65.2, 97.2, 134.9], "permission": [65.2, 97.2, 134.9], "controls": [65.2, 97.2, 134.9], "reply": [65.2, 97.2, 134.9], "after_selection": [65.2, 97.2, 134.9]}}, "later": {"base": {"n": 20, "has": 0, "partial": 0, "lost": 0, "minHeld": 650, "route": [91.2, 110.5, 130.5], "model": [91.2, 110.5, 130.5], "speed": [91.2, 110.5, 130.5], "thinking": [91.2, 110.5, 130.5], "permission": [91.2, 110.5, 130.5], "controls": [91.2, 110.5, 130.5], "reply": [91.2, 110.5, 130.5], "after_selection": [91.2, 110.5, 130.5]}, "trial": {"n": 20, "has": 0, "partial": 0, "lost": 0, "minHeld": 650, "route": [65.2, 97.2, 134.9], "model": [65.2, 97.2, 134.9], "speed": [65.2, 97.2, 134.9], "thinking": [65.2, 97.2, 134.9], "permission": [65.2, 97.2, 134.9], "controls": [65.2, 97.2, 134.9], "reply": [65.2, 97.2, 134.9], "after_selection": [65.2, 97.2, 134.9]}}, "restore": {"base": {"n": 20, "has": 0, "partial": 0, "lost": 0, "minHeld": 650, "route": [91.2, 110.5, 130.5], "model": [91.2, 110.5, 130.5], "speed": [91.2, 110.5, 130.5], "thinking": [91.2, 110.5, 130.5], "permission": [91.2, 110.5, 130.5], "controls": [91.2, 110.5, 130.5], "reply": [91.2, 110.5, 130.5], "after_selection": [91.2, 110.5, 130.5]}, "trial": {"n": 20, "has": 0, "partial": 0, "lost": 0, "minHeld": 650, "route": [65.2, 97.2, 134.9], "model": [65.2, 97.2, 134.9], "speed": [65.2, 97.2, 134.9], "thinking": [65.2, 97.2, 134.9], "permission": [65.2, 97.2, 134.9], "controls": [65.2, 97.2, 134.9], "reply": [65.2, 97.2, 134.9], "after_selection": [65.2, 97.2, 134.9]}}, "repeat": {"base": {"n": 20, "has": 0, "partial": 0, "lost": 0, "minHeld": 650, "route": [91.2, 110.5, 130.5], "model": [91.2, 110.5, 130.5], "speed": [91.2, 110.5, 130.5], "thinking": [91.2, 110.5, 130.5], "permission": [91.2, 110.5, 130.5], "controls": [91.2, 110.5, 130.5], "reply": [91.2, 110.5, 130.5], "after_selection": [91.2, 110.5, 130.5]}, "trial": {"n": 20, "has": 0, "partial": 0, "lost": 0, "minHeld": 650, "route": [65.2, 97.2, 134.9], "model": [65.2, 97.2, 134.9], "speed": [65.2, 97.2, 134.9], "thinking": [65.2, 97.2, 134.9], "permission": [65.2, 97.2, 134.9], "controls": [65.2, 97.2, 134.9], "reply": [65.2, 97.2, 134.9], "after_selection": [65.2, 97.2, 134.9]}}, "large": {"base": {"n": 20, "has": 0, "partial": 0, "lost": 0, "minHeld": 650, "route": [91.2, 110.5, 130.5], "model": [91.2, 110.5, 130.5], "speed": [91.2, 110.5, 130.5], "thinking": [91.2, 110.5, 130.5], "permission": [91.2, 110.5, 130.5], "controls": [91.2, 110.5, 130.5], "reply": [91.2, 110.5, 130.5], "after_selection": [91.2, 110.5, 130.5]}, "trial": {"n": 20, "has": 0, "partial": 0, "lost": 0, "minHeld": 650, "route": [65.2, 97.2, 134.9], "model": [65.2, 97.2, 134.9], "speed": [65.2, 97.2, 134.9], "thinking": [65.2, 97.2, 134.9], "permission": [65.2, 97.2, 134.9], "controls": [65.2, 97.2, 134.9], "reply": [65.2, 97.2, 134.9], "after_selection": [65.2, 97.2, 134.9]}}, "small": {"base": {"n": 20, "has": 0, "partial": 0, "lost": 0, "minHeld": 650, "route": [91.2, 110.5, 130.5], "model": [91.2, 110.5, 130.5], "speed": [91.2, 110.5, 130.5], "thinking": [91.2, 110.5, 130.5], "permission": [91.2, 110.5, 130.5], "controls": [91.2, 110.5, 130.5], "reply": [91.2, 110.5, 130.5], "after_selection": [91.2, 110.5, 130.5]}, "trial": {"n": 20, "has": 0, "partial": 0, "lost": 0, "minHeld": 650, "route": [65.2, 97.2, 134.9], "model": [65.2, 97.2, 134.9], "speed": [65.2, 97.2, 134.9], "thinking": [65.2, 97.2, 134.9], "permission": [65.2, 97.2, 134.9], "controls": [65.2, 97.2, 134.9], "reply": [65.2, 97.2, 134.9], "after_selection": [65.2, 97.2, 134.9]}}}}}, "wins": [["Example query", "1,000 records", 912.6, 103.5, "ms", "Sample", 1]]}</script><script>'use strict'
+          const source = JSON.parse(document.getElementById('evidence').textContent)
+          const el = id => document.getElementById(id)
+          const all = selector => [...document.querySelectorAll(selector)]
+          const phases = {restore:'Startup', first:'First switch', repeat:'Revisit'}
+          const fmt = (value,digits=1) => value.toLocaleString('en-US',{maximumFractionDigits:digits,minimumFractionDigits:digits})
+          const num = x => (x>0?'+':'')+fmt(x)
+          let mode = 0
+          let run = String(source.main)
+          const badges=['Median','95th percentile','Worst case']
+          function row(title, subtitle, a, b, unit='ms', detail='', digits=1) {
+            const ratio = a ? (1-b/a)*100 : null
+            const pct=ratio===null?'—':Math.abs(ratio)<.05?'Flat':(ratio>0?'−':'+')+fmt(Math.abs(ratio))+'%'
+            const tone = a===b?'':a>b?'good':'bad'
+            const maximum = Math.max(a,b,1e-9)
+            const bar = (value, c) => '<div class="'+c+'"><i><b style="width:'+(value*100/maximum)+'%"></b></i><span>'+fmt(value,digits)+' '+unit+'</span></div>'
+            return '<div class="row" role="group" aria-label="'+title+' '+subtitle+'"><div class="name">'+title+'<small>'+subtitle+'</small></div><div class="lines">'+bar(a,'before')+bar(b,tone)+'</div><div class="change '+tone+'">'+pct+'<small>'+detail+'</small></div></div>'
+          }
+          function settingsPanel(study) {
+            const panel=el('settingsPanel')
+            panel.hidden=!study.fields
+            if(!study.fields)return
+            const k=el('fieldPhase').value
+            const {base:a, trial:b}=study.fields[k]
+            const items=[['route','Selected chat'],['model','Model'],['speed','Speed'],['thinking','Thinking'],['permission','Permissions'],['controls','All four together'],['reply','Saved reply']]
+            el('fieldBars').innerHTML=items.map(([key,label])=>{
+              const left=a[key][mode], right=b[key][mode]
+              return row(label,badges[mode]+' · '+b.n+' per build',left,right,'ms',num(right-left)+' ms')
+            }).join('')
+            const each=(key)=>fmt(a[key][mode])+' → '+fmt(b[key][mode])+' ms'
+            el('fieldSummary').textContent='From the selected row to all four settings, '+each('after_selection')+'. A visible loading indicator appeared in '+a.has+' of '+a.n+' baseline visits and '+b.has+' of '+b.n+' candidate visits.'
+            el('fieldExtra').textContent='Partial mismatches appeared in '+a.partial+' → '+b.partial+' visits. The expected state was observed for at least '+Math.floor(Math.min(a.minHeld,b.minHeld))+' ms. Complete settings disappeared after appearing in '+a.lost+' → '+b.lost+' visits.'
+          }
+          el('fieldPhase').addEventListener('change',()=>settingsPanel(source.studies[run]))
+          function renderChart(){
+            const study=source.studies[run]
+            settingsPanel(study)
+            el('trialnote').textContent=study.note
+            el('trialurl').href='https://github.com/elsondev2/zyra/actions/runs/'+study.run
+            el('runref').textContent=study.sha.slice(0,9)
+            const groups=Object.entries(phases)
+            for(const field of ['controls','reply']){
+              el(field).innerHTML=groups.map(([key,label])=>{
+                const rec=study.stats[key+'_'+field], before=rec.base[mode], after=rec.trial[mode]
+                return row(label,(key==='restore'?'20 launches':'140 visits')+' per build',before,after,'ms',num(rec.delta[mode])+' ms')
+              }).join('')
+            }
+            el('uncertainty').innerHTML=groups.map(([key,label])=>{
+              const j=field=>{ const r=study.stats[key+'_'+field]
+                  const range=r[mode===0?'median_interval':'p95_interval']
+                  if(mode===2)return '<td class="num">'+num(r.delta[2])+'</td>'
+                  const cls= range[1]<0?'good':range[0]>0?'bad':''
+                  return '<td class="num '+cls+'">'+num(range[0])+' to '+num(range[1])+'</td>' }
+              return '<tr><td>'+label+'</td>'+j('controls')+j('reply')+'</tr>'
+            }).join('')
+            el('variation').textContent=mode===2?'Worst observed change in ms. Each maximum is one visit.':'95% bootstrap intervals for the '+badges[mode].toLowerCase()+' change, in ms. When the range crosses zero the direction is uncertain.'
+            el('checks').textContent=study.quality
+            all('[data-mode]').forEach(b=>b.setAttribute('aria-pressed',String(Number(b.dataset.mode)===mode)))
+            distribution()
+          }
+          function distribution(){
+            const key=el('scatter').value, [group,field]=key.split('_')
+            const pairs=source.studies[run].raw, start=group==='restore'?0:group==='first'?1:8, n=start?7:1
+            const v=['base','trial'].map(name=>pairs.filter(r=>r.name===name).flatMap(s=>s.visits.slice(start,start+n).map(u=>u[field==='controls'?1:2])).sort((a,b)=>a-b))
+            const max=Math.ceil(Math.max(...v[0],...v[1])/20)*20
+            const xs=i=>64+698*i/(v[0].length-1), ys=y=>204-185*y/max
+            let svg='<svg viewBox="0 0 814 250" role="img" aria-label="Ordered times per visit. The slowest observations are on the right."><title>Sorted '+phases[group]+' '+field+' times in milliseconds</title>'
+            for (let i=0;i<=4;i++){
+              const y=ys(max*i/4)
+              svg+='<path stroke="#273443" d="M64 '+y+'H762"/><text x="52" y="'+(y+4)+'" text-anchor="end">'+fmt(max*i/4,0)+'</text>'
+            }
+            for(const p of [0,.5,.95]){
+              const x=xs((v[0].length-1)*p)
+              svg+='<path d="M'+x+' 13V207" stroke="#495c70" stroke-dasharray="3 4"/><text x="'+x+'" y="233" text-anchor="middle">'+(p===0?'Fastest':p===.5?'Median':'p95')+'</text>'
+            }
+            v.forEach((serie,i)=>{
+              const c=i===0?'#879bad':'#5bdbc2'
+              svg+='<polyline fill="none" stroke="'+c+'" stroke-linejoin="round" stroke-width="2.6" points="'+serie.map((y,j)=>xs(j)+','+ys(y)).join(' ')+'"/>'
+              serie.forEach((y,j)=>{svg+='<circle fill="'+c+'" cx="'+xs(j)+'" cy="'+ys(y)+'" r="'+(serie.length===20?3:1.8)+'"><title>'+(i===0?'Preview':'Candidate')+' · '+(j+1)+' / '+serie.length+' · '+fmt(y)+' ms</title></circle>'})
+            })
+            el('dist').innerHTML=svg+'</svg>'
+            el('distinfo').textContent='From fastest to slowest, '+v[0].length+' observations per build in milliseconds. The slowest visit changed from '+fmt(v[0].at(-1))+' to '+fmt(v[1].at(-1))+' ms.'
+          }
+          function showScreen(name){
+            all('[data-width]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.width===name)))
+            all('#screens figure').forEach(f=>{f.hidden=f.dataset.screen!==name})
+          }
+          function updateExpand(){
+            const visible=all('.prlist details:not([hidden])')
+            el('expand').disabled=visible.length===0
+            el('expand').textContent=visible.length && visible.every(d=>d.open)?'Collapse all':'Expand all'
+          }
+          function filterPRs(){
+            let total=0
+            const q=el('query').value.toLowerCase().trim(), risk=el('risk').value, area=el('area').value
+            all('.prlist details').forEach(d=>{
+              d.hidden=!!((area && d.dataset.area!==area)||(risk && d.dataset.risk!==risk)||(q && !d.textContent.toLowerCase().includes(q)))
+              if(!d.hidden)total++
+            })
+            el('count').textContent=total+' of '+all('.prlist details').length+' changes'
+            el('noresults').hidden=total!==0
+            updateExpand()
+          }
+          all('[data-mode]').forEach(b=>b.addEventListener('click',()=>{mode=Number(b.dataset.mode);renderChart()}))
+          all('[data-width]').forEach(b=>b.addEventListener('click',()=>showScreen(b.dataset.width)))
+          el('study').addEventListener('change',e=>{run=e.target.value;renderChart()})
+          el('scatter').addEventListener('change',distribution)
+          for (const n of ['query','risk','area']) el(n).addEventListener('input',filterPRs)
+          el('clear').addEventListener('click',()=>{for(const n of ['query','risk','area'])el(n).value='';filterPRs()})
+          el('expand').addEventListener('click',()=>{
+            const items=all('.prlist details:not([hidden])')
+            const open=items.some(d=>!d.open)
+            items.forEach(d=>{d.open=open})
+            updateExpand()
+          })
+          document.querySelector('.prlist').addEventListener('toggle',updateExpand,true)
+          el('study').value=run
+          function jump(){
+            const target=document.getElementById(location.hash.slice(1))
+            if(target && target.matches('.prlist details')){
+              el('clear').click();target.open=true;target.scrollIntoView({block:'start'})
+            }
+          }
+          window.addEventListener('hashchange',jump)
+          let activeFrame=false
+          function track(){
+            activeFrame=false
+            const links=all('nav a')
+            const active=links.slice().reverse().find(a=>document.querySelector(a.hash).getBoundingClientRect().top<=120)||links[0]
+            links.forEach(a=>a.classList.toggle('sel',a===active))
+          }
+          window.addEventListener('scroll',()=>{if(!activeFrame){activeFrame=true;requestAnimationFrame(track)}},{passive:true})
+          renderChart()
+          el('otherwins').innerHTML=source.wins.map(w=>row(...w)).join('')
+          filterPRs()
+          showScreen('1240')
+          track()
+          jump()
+          </script><script>(async()=>{
+           const $=q=>document.querySelector(q)
+           const change=(q,val,kind='change')=>{const e=$(q);e.value=val;e.dispatchEvent(new Event(kind,{bubbles:true}))}
+           const verify=(test,n)=>{if(!test)throw Error(n)}
+           const show=(id)=>{const item=$(id);window.scrollTo({top:Math.max(0,item.getBoundingClientRect().top+window.scrollY-76),behavior:'instant'})}
+           const mark=(s)=>{document.documentElement.setAttribute('data-result',s)}
+           try {
+            document.documentElement.style.scrollBehavior='auto'
+            verify(document.querySelectorAll('#controls .row').length===3,'controls')
+            verify(document.querySelectorAll('#reply .row').length===3,'reply')
+            verify(document.querySelectorAll('#fieldBars .row').length===7,'fields')
+            verify(document.querySelectorAll('#dist circle').length>0,'distribution')
+            change('#study','1');verify($('#settingsPanel').hidden,'old')
+            change('#study','2');verify(!$('#settingsPanel').hidden,'new')
+            change('#fieldPhase','firstclick');verify($('#fieldSummary').innerText.includes('20'),'firstclick')
+            $('[data-mode="1"]').click();verify($('[data-mode="1"]').getAttribute('aria-pressed')==='true','p95')
+            $('[data-mode="2"]').click();verify($('#variation').textContent.includes('Worst'),'maximum')
+            $('[data-mode="0"]').click()
+            $('[data-width="930"]').click()
+            verify(!$('[data-screen="930"]').hidden&&$('[data-screen="1240"]').hidden,'compact')
+            change('#query','abcdefghijk','input');verify(!$('#noresults').hidden,'empty')
+            change('#query','#130','input');verify($('#count').innerText.startsWith('1 of'),'filter')
+            $('#expand').click();verify($('#pr130').open,'expand')
+            $('#clear').click();verify($('#count').innerText.startsWith('3 of 3'),'clear')
+            change('#risk','Medium','input');verify($('#count').innerText.startsWith('2 of'),'risk')
+            $('#clear').click()
+            await document.fonts.ready
+            const w=document.documentElement.clientWidth
+            verify(document.documentElement.scrollWidth<=w,'page-width')
+            for(const q of ['header','h1','.actions','.prlist','section','.chart','.panel','.outcomes','.row','.name','.change','.lines','button','select','input']){
+             for(const node of document.querySelectorAll(q)){
+              if(!node.clientWidth)continue
+              const rect=node.getBoundingClientRect()
+              verify(rect.left>=-1&&rect.right<=w+1,'bounds-'+q)
+              if(!['select','input','button'].includes(q))verify(node.scrollWidth<=node.clientWidth+2,'overflow-'+q)
+             }
+            }
+            if(location.search==='?fields'){show('#settingsPanel')}
+            if(location.search==='?changes'){show('#changes')}
+            mark('PASS')
+           }catch(e){mark('FAIL-'+String(e.message).replace(/[^-\w.]/g,'-').slice(0,80))}
+          })()
+          </script></body></html>
+          END_PAGE
+          mkdir samples
+          status=0
+          for width in 1360 390; do
+            for view in start fields changes; do
+              google-chrome --headless --no-first-run --disable-gpu --disable-sync --disable-background-networking --no-default-browser-check --disable-dev-shm-usage --disable-extensions --hide-scrollbars --user-data-dir="$RUNNER_TEMP/fixture" --window-size="$width,940" --virtual-time-budget=1500 --screenshot="samples/$view-$width.png" --dump-dom "file://$PWD/fixture.html?$view" > result.html 2>chrome.log
+              echo "$width $view $(grep -o 'data-result="[^"]*"' result.html | head -1)"
+              grep -q 'data-result="PASS"' result.html || status=1
+              test -s "samples/$view-$width.png"
+            done
+          done
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: offline-layout-smoke
+          path: samples/*.png
+          if-no-files-found: error
+          retention-days: 1
 
   controls:
     if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && (inputs.suite == 'controls' || inputs.suite == 'overlap' || inputs.suite == 'ack')
