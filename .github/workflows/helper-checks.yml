@@ -469,6 +469,8 @@ jobs:
           run_test npm run test:file-delete-index
           run_test bun scripts/test-assistant-paged-history.ts
           run_test bun scripts/test-assistant-composer-canonical-sync.ts
+          run_test bun scripts/test-live-dictation.ts
+          run_test bun scripts/test-dictation-continuity.ts
           run_test bun scripts/test-assistant-thread-load.ts
           run_test bun scripts/test-assistant-shell-startup.tsx
           run_test bun scripts/test-assistant-chat-routing.ts
@@ -870,7 +872,6 @@ jobs:
           if(counts.trial||counts.base) process.exitCode=1
           NODE
           git diff --exit-code
-
 
   controls:
     if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'controls'
@@ -1308,7 +1309,10 @@ jobs:
                           else delete result.reply
                           if (ready && finalVisible) {
                               result.together ??= t
-                              if (++stable >= 6) {
+                              if (++stable === 6) result.stable ??= t
+                              if (stable >= 6 && t - result.together >= 650) {
+                                  result.observedThrough = t
+                                  result.heldMs = Math.round(t - result.together)
                                   if (isRestore) {
                                       const nav = performance.getEntriesByType('navigation')[0]
                                       result.dom = Math.round(nav.domContentLoadedEventEnd)
@@ -1540,6 +1544,11 @@ jobs:
                   rows[name].push({ ...r, pair })
               }
               stats[name].push(result.stats)
+              const held = result.samples.map(s => s.heldMs)
+              assert.ok(Math.min(...held) >= 650)
+              console.log('PERF_HELD', JSON.stringify({ name, pair, minimum: Math.min(...held), maximum: Math.max(...held),
+                  incorrect: result.samples.filter(s => s.incorrect > 0).length, lost: result.samples.filter(s => s.lost > 0).length,
+                  after: result.samples.filter(s => s.together > s.stable).length }))
               console.log('PERF_BOOT', JSON.stringify({ name, pair, ...result.samples[0] }))
               console.log('PERF_VISITS', JSON.stringify({ name, pair, visits: result.samples.map(s => [s.idx, s.controls, s.reply]) }))
           }
