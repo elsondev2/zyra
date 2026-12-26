@@ -1096,8 +1096,24 @@ jobs:
         run: |
           test "$(git -C base rev-parse HEAD)" = "$BASE_SHA"
           test "$(git -C trial rev-parse HEAD)" = "$SHA"
-          cmp base/package-lock.json trial/package-lock.json
-          cmp base/desktop/package-lock.json trial/desktop/package-lock.json
+          node - <<'ZYRA_LOCKFILES'
+          const assert = require('node:assert/strict')
+          const read = (dir,f) => JSON.parse(require('node:fs').readFileSync(dir+'/'+f,'utf8'))
+          for (const prefix of ['', 'desktop/']) {
+            const base = read('base',prefix+'package-lock.json')
+            const trial = read('trial',prefix+'package-lock.json')
+            assert.equal(base.version,'0.8.0')
+            for (const [dir,p] of [['base',base],['trial',trial]]) {
+              assert.equal(p.version,read(dir,prefix+'package.json').version)
+              assert.equal(p.version,read(dir,'package.json').version)
+              assert.equal(p.version,p.packages[''].version)
+            }
+            assert.ok(['0.8.0','0.8.5'].includes(trial.version))
+            trial.version=trial.packages[''].version=base.version
+            assert.deepEqual(trial,base)
+          }
+          console.log('Dependencies and all lockfile content except the two checked product version fields match')
+          ZYRA_LOCKFILES
       - uses: actions/setup-node@v4
         with:
           node-version: '22.22.0'
@@ -1639,7 +1655,7 @@ jobs:
                   if (channel === 'zyra:onboarding:get-state') return { success: true, snapshot: setup }
                   if (channel.startsWith('zyra:preferences:')) return { success: true, snapshot: prefs }
                   if (channel === 'window:getRuntimeInfo') return { platform: 'win32', appName: 'Zyra',
-                      appVersion: '0.8.0', isPackaged: true, channel: 'development' }
+                      appVersion: require(join(process.cwd(),'desktop','package.json')).version, isPackaged: true, channel: 'development' }
                   if (channel.startsWith('window:is')) return false
                   if (channel.startsWith('devscope:assistant:')) {
                       const method = channel.split(':').at(-1)
