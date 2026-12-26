@@ -1027,6 +1027,13 @@ jobs:
                           const t = Math.round((performance.now() - origin) * 10) / 10
                           result.frames++
                           result.firstSample ??= t
+                          if (isRestore) {
+                              const opening = document.querySelector('[aria-label="Opening Zyra"]')
+                              if (seen(opening)) result.hadOpening = true
+                              else if (result.hadOpening) result.opened ??= t
+                              if (seen(document.querySelector('textarea'))) result.textarea ??= t
+                              if (seen(document.querySelector('[aria-label="Loading chat settings"]'))) result.settingsPlaceholder ??= t
+                          }
                           if (selected) {
                               result.route ??= t
                               for (const [name, valid] of Object.entries(ok)) if (valid) result[name] ??= t
@@ -1044,7 +1051,16 @@ jobs:
                           else delete result.reply
                           if (ready && finalVisible) {
                               result.together ??= t
-                              if (++stable >= 6) return resolve(result)
+                              if (++stable >= 6) {
+                                  if (isRestore) {
+                                      const nav = performance.getEntriesByType('navigation')[0]
+                                      result.dom = Math.round(nav.domContentLoadedEventEnd)
+                                      result.loaded = Math.round(nav.loadEventEnd)
+                                      result.paint = performance.getEntriesByName('first-contentful-paint')[0]?.startTime
+                                      result.resources = performance.getEntriesByType('resource').filter(v => v.initiatorType === 'script').length
+                                  }
+                                  return resolve(result)
+                              }
                           } else {
                               stable = 0
                               delete result.together
@@ -1199,6 +1215,15 @@ jobs:
               }
               assert.equal(win.isVisible() || win.isFocused(), false)
               const stats = await invoke('stats')
+              if (['base','trial'].includes(process.env.QA_FRAME)) {
+                  for (const [width,height] of [[1240,820],[930,720]]) {
+                      win.setContentSize(width,height)
+                      await wait(450)
+                      const image = await contents.capturePage()
+                      assert.ok(!image.isEmpty())
+                      writeFileSync(join(__dirname,'evidence',process.env.QA_FRAME+'-'+width+'.png'), image.toPNG(),{flag:'wx'})
+                  }
+              }
               assert.equal(stats.selected, 14)
               assert.ok(stats.catalog.length >= 8 && stats.detail.length >= 8 && stats.reads >= 8, JSON.stringify(stats))
               writeFileSync(join(home, 'samples.json'), JSON.stringify({ samples, stats }), { flag: 'wx' })
@@ -1244,6 +1269,7 @@ jobs:
                   ZYRA_ANALYTICS_ENABLED: '0', ZYRA_OFFLINE: '1', NODE_ENV: 'production', QA_BUN_EXE: bun }
               if (preflight) return require('./preflight.cjs')(root, env, [join(__dirname, 'backend.ts'), '7'], name)
               const electron = createRequire(join(root, 'desktop', 'package.json'))('electron')
+              if (pair === 0) env.QA_FRAME = name
               const initial = (7 - pair % 8)
               const job = spawnSync(electron, [join(__dirname,'renderer.cjs'), String(initial)],
                   { env, cwd: root, windowsHide: true, stdio: 'inherit', timeout: 175000 })
@@ -1257,6 +1283,7 @@ jobs:
                   rows[name].push({ ...r, pair })
               }
               stats[name].push(result.stats)
+              console.log('PERF_BOOT', JSON.stringify({ name, pair, ...result.samples[0] }))
               console.log('PERF_VISITS', JSON.stringify({ name, pair, visits: result.samples.map(s => [s.idx, s.controls, s.reply]) }))
           }
           async function main() {
@@ -1347,9 +1374,35 @@ jobs:
               test -f desktop/out/preload/index.cjs
             )
           done
+      - name: Compare built code without collecting bundle contents
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import { readdirSync, readFileSync, statSync } from 'node:fs'
+          import { createHash } from 'node:crypto'
+          for (const name of ['base','trial']) {
+            const dir=name+'/desktop/out/renderer'
+            const files=readdirSync(dir,{recursive:true}).filter(p=>/\.(js|css|html)$/.test(p)).sort()
+            let bytes=0; const hash=createHash('sha256')
+            for (const key of files) { const b=readFileSync(dir+'/'+key); bytes+=b.length; hash.update(b) }
+            console.log('PERF_BUNDLE',JSON.stringify({name,files:files.length,bytes,sha256:hash.digest('hex')}))
+          }
+          NODE
       - name: Sample twenty counterbalanced pairs with fresh profiles
         shell: pwsh
         run: |
           $env:QA_BUN_EXE = (Get-Command bun.exe -CommandType Application).Source
+          New-Item -Type Directory -Path probe/evidence | Out-Null
           node probe/run.cjs base trial 20
+      - name: Share only rendered synthetic fixture screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-composer-${{ github.run_id }}
+          path: |
+            probe/evidence/base-1240.png
+            probe/evidence/base-930.png
+            probe/evidence/trial-1240.png
+            probe/evidence/trial-930.png
+          if-no-files-found: error
+          retention-days: 2
 
