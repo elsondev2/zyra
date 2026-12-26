@@ -967,7 +967,6 @@ jobs:
           NODE
           git diff --exit-code
 
-
   controls:
     if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'controls'
     name: Compare composer and reply readiness on Windows
@@ -1389,6 +1388,16 @@ jobs:
                           }
                           if (selected) {
                               result.route ??= t
+                              if (seen(document.querySelector('[aria-label="Loading chat settings"]'))) {
+                                  result.placeholderSamples = (result.placeholderSamples || 0) + 1
+                                  result.firstPlaceholder ??= t
+                                  result.lastPlaceholder = t
+                              }
+                              if (seen(document.querySelector('textarea'))) result.selectedInput ??= t
+                              if (!visible && ((seen(model) && !ok.model) || (seen(effort) && !ok.effort) ||
+                                      (seen(speed) && !ok.speed) || (seen(word) && !ok.permission))) {
+                                  result.partialWrong = (result.partialWrong || 0) + 1
+                              }
                               for (const [name, valid] of Object.entries(ok)) if (valid) result[name] ??= t
                               if (!visible) result.hidden++
                               if (visible && !Object.values(ok).every(Boolean)) result.incorrect++
@@ -1645,6 +1654,10 @@ jobs:
                   incorrect: result.samples.filter(s => s.incorrect > 0).length, lost: result.samples.filter(s => s.lost > 0).length,
                   after: result.samples.filter(s => s.together > s.stable).length }))
               console.log('PERF_BOOT', JSON.stringify({ name, pair, ...result.samples[0] }))
+              console.log('PERF_FIELDS', JSON.stringify({ name, pair, fields: result.samples.map(s => [
+                  s.route, s.selectedInput, s.model, s.speed, s.effort, s.permission, s.hidden, s.placeholderSamples || 0,
+                  s.firstPlaceholder, s.lastPlaceholder, s.partialWrong || 0, s.incorrect, s.lost, s.heldMs
+              ]) }))
               console.log('PERF_VISITS', JSON.stringify({ name, pair, visits: result.samples.map(s => [s.idx, s.controls, s.reply]) }))
           }
           async function main() {
