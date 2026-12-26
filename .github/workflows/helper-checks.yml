@@ -9,7 +9,7 @@ on:
         description: Exact reviewed justelson/zyra commit
       suite:
         type: choice
-        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded, shards, isolation, controls, witness, profiles, cold, phase, closing, overlap, fullclose, ack, layout]
+        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded, shards, isolation, controls, witness, profiles, cold, phase, closing, overlap, fullclose, ack, layout, handoff]
         required: true
         description: Validation group
 permissions:
@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   check:
-    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded","shards","isolation","controls","witness","profiles","cold","phase","closing","overlap","fullclose","ack","layout"]'), inputs.suite)
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded","shards","isolation","controls","witness","profiles","cold","phase","closing","overlap","fullclose","ack","layout","handoff"]'), inputs.suite)
     strategy:
       fail-fast: false
       matrix:
@@ -2433,3 +2433,58 @@ jobs:
           if-no-files-found: error
           retention-days: 2
 
+  handoff:
+    name: Check analytics, runtime and dependency contracts
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'handoff' && inputs.source_sha == '1fe6b1616a474a5b9673ce59bfe3ffa1de0c1d7d'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      SHA: 1fe6b1616a474a5b9673ce59bfe3ffa1de0c1d7d
+      NODE_OPTIONS: --max-old-space-size=4096
+    steps:
+      - name: Check out candidate
+        uses: actions/checkout@v4
+        with:
+          repository: justelson/zyra
+          ref: 1fe6b1616a474a5b9673ce59bfe3ffa1de0c1d7d
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify exact revision
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.0'
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+      - name: Install dependencies
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm --prefix desktop ci --no-audit --no-fund
+      - name: Check privacy and analytics using the fake transport
+        run: |
+          node bin/zyra.mjs --version
+          npm run test:analytics
+          npm run benchmark:analytics
+          npm run privacy-check
+      - name: Verify Browser and Desktop types
+        run: |
+          npm run ui:typecheck
+          npm --prefix desktop run typecheck:browser-runtime
+      - name: Compile production Desktop
+        run: npm run ui:build
+      - name: Verify staged runtime
+        run: |
+          npm --prefix desktop run runtime:stage
+          npm --prefix desktop run runtime:validate
+          npm --prefix desktop run test:packaged-runtime
+          git diff --check
+      - name: Check production dependencies for both packages
+        if: ${{ !cancelled() }}
+        run: |
+          result=0
+          npm audit --omit=dev --audit-level=low || result=1
+          npm audit --omit=dev --audit-level=low --prefix desktop || result=1
+          exit "$result"
