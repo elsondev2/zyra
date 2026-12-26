@@ -2556,75 +2556,165 @@ jobs:
           npm --prefix desktop run test:packaged-runtime
           git diff --check
           test "$(git diff --name-only HEAD)" = 'desktop/scripts/test-packaged-runtime-contract.ts'
-  auditdeps:
-    name: Reproduce the three failures on Dev.127 (${{ matrix.os }})
+  resolve:
+    name: Resolve separate 0.8.5 dependency review
     if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'deps' && inputs.source_sha == '1fe6b1616a474a5b9673ce59bfe3ffa1de0c1d7d'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2025]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 55
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
+    timeout-minutes: 20
     env:
-      SRC: 1fe6b1616a474a5b9673ce59bfe3ffa1de0c1d7d
-      ZYRA_CHECK_CONCURRENCY: 3
+      REF: 1fe6b1616a474a5b9673ce59bfe3ffa1de0c1d7d
     steps:
       - uses: actions/checkout@v4
         with:
           ref: 1fe6b1616a474a5b9673ce59bfe3ffa1de0c1d7d
           repository: justelson/zyra
           persist-credentials: false
-          fetch-depth: 2
+      - name: Verify the frozen source
+        run: test "$(git rev-parse HEAD)" = "$REF"
       - uses: actions/setup-node@v4
         with:
           node-version: '22.22.0'
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.9
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.13'
-      - uses: actions/setup-dotnet@v4
-        if: runner.os == 'Windows'
-        with:
-          dotnet-version: '8.0.x'
-      - name: Verify untouched Preview source
+      - name: Reproduce all four production audits on unchanged locks
         shell: bash
-        run: test "$(git rev-parse HEAD)" = "$SRC"
-      - name: Install root and Desktop from checked locks
+        run: |
+          mkdir -p "$RUNNER_TEMP/evidence"
+          for folder in . desktop mobile/gateway extensions/zyra-browser-control; do
+            file=root
+            case "$folder" in desktop) file=desktop ;; mobile/gateway) file=gateway ;; extensions/*) file=extension ;; esac
+            (cd "$folder" && npm audit --omit=dev --audit-level=low --json --package-lock-only > "$RUNNER_TEMP/evidence/$file-before.json") || test "$?" = 1
+            jq -e '.metadata.vulnerabilities | select(.total>0)' "$RUNNER_TEMP/evidence/$file-before.json"
+          done
+      - name: Check all four manifests and update reviewed pins
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json,pathlib
+          for folder,indent,pins in [
+            ('mobile/gateway',2,{'ws':'8.23.4'}),
+            ('extensions/zyra-browser-control',2,{'zod':'4.6.7'}),
+            ('.',2,{'@modelcontextprotocol/client':'2.6.0','cross-spawn':'7.1.2','minimatch':'11.0.27','semver':'7.8.6','stream-json':'3.9.1','undici':'8.14.1','ws':'8.23.4'}),
+            ('desktop',4,{'simple-git':'4.3.0','hast-util-from-html':'2.1.0','react-router-dom':'7.18.8','systeminformation':'5.33.41','katex':'0.19.2'})]:
+              path=pathlib.Path(folder)/'package.json'
+              content=path.read_text()
+              obj=json.loads(content)
+              assert obj['version']=={'mobile/gateway':'0.1.0','extensions/zyra-browser-control':'1.1.3'}.get(folder,'0.8.5')
+              assert pins.keys()<=obj['dependencies'].keys()
+              obj['dependencies'].update(pins)
+              if folder=='desktop':
+                  obj['overrides'].update({'js-yaml':'4.3.3','dompurify':'3.5.2','katex':'$katex','electron-updater':{'semver':'7.8.6'}})
+                  assert obj['devDependencies']['electron'].endswith('/v43.2.0%2Bwvcus.tar.gz')
+                  obj['devDependencies']['electron']=obj['devDependencies']['electron'].replace('v43.2.0%2B','v43.8.13%2B')
+              path.write_text(json.dumps(obj,ensure_ascii=False,indent=indent)+('\n' if content.endswith('\n') else ''))
+          PY
+      - name: Resolve the targeted lockfile entries without lifecycle scripts
+        shell: bash
+        run: |
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+          npm update node-forge zod --package-lock-only --ignore-scripts --no-audit --no-fund
+          (
+            cd desktop
+            npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+            npm update hast-util-raw parse5 @modelcontextprotocol/client @modelcontextprotocol/core cross-spawn es-toolkit undici zod semver --package-lock-only --ignore-scripts --no-audit --no-fund
+          )
+          npm --prefix mobile/gateway install --package-lock-only --ignore-scripts --no-audit --no-fund
+          npm --prefix mobile/gateway update node-forge --package-lock-only --ignore-scripts --no-audit --no-fund
+          npm --prefix extensions/zyra-browser-control install --package-lock-only --ignore-scripts --no-audit --no-fund
+          bun install --lockfile-only --ignore-scripts
+          python - <<'PY'
+          import pathlib,json,re
+          path=pathlib.Path('bun.lock')
+          content=path.read_text()
+          root=json.load(open('package-lock.json'))['packages']
+          for name in ['node-forge','zod']:
+              p=root['node_modules/'+name]
+              assert not p.get('dependencies') and p['integrity'].startswith('sha512-')
+              new='    "'+name+'": ["'+name+'@'+p['version']+'", "", {}, "'+p['integrity']+'"],'
+              content,count=re.subn('(?m)^    "'+name+'": .*$',new,content)
+              assert count==1
+          content,count=re.subn('(?m)^    "@google/genai/ws": .+\n\n','',content)
+          assert count==1
+          path.write_text(content)
+          PY
+          bun install --frozen-lockfile --ignore-scripts
+          bun install --lockfile-only --ignore-scripts
+          bun install --frozen-lockfile --ignore-scripts
+          python - <<'PY'
+          import pathlib,json
+          text=pathlib.Path('bun.lock').read_text()
+          npm=json.load(open('package-lock.json'))['packages']
+          for name in ['zod','node-forge','ws','@modelcontextprotocol/client','@modelcontextprotocol/core','cross-spawn','minimatch','semver','stream-json','undici']:
+              record=npm['node_modules/'+name]
+              assert text.count('["'+name+'@')==1 and '"'+name+'@'+record['version']+'"' in text and record['integrity'] in text, name
+          PY
+          git diff --stat
+          node - <<'NODE'
+          const a=require('./desktop/package-lock.json').packages['node_modules/electron']
+          const assert=require('node:assert/strict')
+          assert.equal(a.version,'43.8.13+wvcus')
+          assert.equal(a.integrity,'sha512-8LLrZjFVlKRKFOp0WQm1/QjIRkJLoq17jiuXZyRjqPnETTusfM5YLYRbdjeqAvNwLrSXN0IE024niFGgz3gqbw==')
+          for(const path of ['.','./desktop']){
+            const p=require(path+'/package-lock.json').packages
+            for(const [k,v] of Object.entries(p)) if(!v.dev&&/(cross-spawn|argv-parser|simple-git|zod|node-forge|katex|semver|dompurify|js-yaml|parse5|react-router|undici|es-toolkit|@modelcontextprotocol\/client|electron|minimatch)$/.test(k))console.log('PRODUCTION',k,v.version)
+          }
+          NODE
+      - name: Check updated production dependency records
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          result=0
+          for folder in . desktop mobile/gateway extensions/zyra-browser-control; do
+            file=root
+            case "$folder" in desktop) file=desktop ;; mobile/gateway) file=gateway ;; extensions/*) file=extension ;; esac
+            (cd "$folder" && npm audit --omit=dev --audit-level=low --json --package-lock-only > "$RUNNER_TEMP/evidence/$file-after.json") || result=1
+            jq -e '.metadata.vulnerabilities, (.vulnerabilities|keys)' "$RUNNER_TEMP/evidence/$file-after.json"
+          done
+          exit "$result"
+      - name: Install clean production and development copies and regenerate notices
+        if: ${{ !cancelled() && hashFiles('desktop/package-lock.json') != '' }}
         shell: bash
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
-          npm --prefix desktop ci --no-audit --no-fund
-      - name: Prepare a disposable native session
-        if: runner.os == 'Linux'
+          npm --prefix desktop ci --ignore-scripts --no-audit --no-fund
+          npm --prefix extensions/zyra-browser-control ci --ignore-scripts --no-audit --no-fund
+          npm --prefix mobile/gateway ci --ignore-scripts --no-audit --no-fund
+          python - <<'PY'
+          from pathlib import Path
+          p=Path('scripts/generate-third-party-licenses.mjs')
+          text=p.read_text()
+          line='  { scope: "Zyra Desktop", directory: path.join(root, "desktop") },'
+          assert text.count(line)==1
+          updated=text.replace(line,line+'\n  { scope: "Zyra browser extension", directory: path.join(root, "extensions", "zyra-browser-control") },\n  { scope: "Zyra mobile gateway", directory: path.join(root, "mobile", "gateway") },')
+          updated=updated.replace('production JavaScript packages used by the shared runtime and Desktop app,', 'production JavaScript packages used by the shared runtime, Desktop app,"\n    "browser extension and mobile gateway,')
+          p.write_text(updated)
+          PY
+          npm run licenses:generate
+          npm run licenses:check
+          grep -q 'Zyra mobile gateway' THIRD_PARTY_LICENSES.txt
+          grep -q 'Zyra browser extension' THIRD_PARTY_LICENSES.txt
+          for dir in . desktop mobile/gateway extensions/zyra-browser-control; do
+            file="$RUNNER_TEMP/all-audit.json"
+            (cd "$dir" && npm audit --json --package-lock-only > "$file") || test "$?" = 1
+            echo "All scopes $dir"
+            jq -c '[.metadata.vulnerabilities, (.vulnerabilities|keys)]' "$file"
+          done
+          bun audit --production
+      - name: Limit review output to the reviewed dependency records
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
-          test -f desktop/node_modules/electron/dist/chrome-sandbox
-          test ! -L desktop/node_modules/electron/dist/chrome-sandbox
-          sudo chown root:root desktop/node_modules/electron/dist/chrome-sandbox
-          sudo chmod 4755 desktop/node_modules/electron/dist/chrome-sandbox
-          sudo apt-get update -qq
-          sudo apt-get install --no-install-recommends -y gnome-keyring libsecret-1-0 libglib2.0-bin
-          Xvfb :91 -screen 0 1600x1000x24 -ac -nolisten tcp > "$RUNNER_TEMP/xvfb.log" 2>&1 &
-          echo 'DISPLAY=:91' >> "$GITHUB_ENV"
-      - name: Gateway with Dev.127 dependencies
-        shell: bash
-        run: |
-          npm --prefix mobile/gateway ci --no-audit --no-fund
-          npm --prefix mobile/gateway test
-      - name: Markdown with Dev.127 dependencies
+          git diff --stat
+          git diff --binary --full-index -- package.json package-lock.json bun.lock desktop/package.json desktop/package-lock.json THIRD_PARTY_LICENSES.txt scripts/generate-third-party-licenses.mjs mobile/gateway/package.json mobile/gateway/package-lock.json extensions/zyra-browser-control/package.json extensions/zyra-browser-control/package-lock.json > "$RUNNER_TEMP/evidence/dependency.patch"
+          test -s "$RUNNER_TEMP/evidence/dependency.patch"
+          ls -l "$RUNNER_TEMP/evidence"
+      - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
-        working-directory: desktop
-        run: node scripts/test-file-markdown-electron.mjs
-      - name: All desktop types on the frozen build
-        if: ${{ !cancelled() }}
-        run: npm run ui:typecheck
-      - name: Confirm original tree
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          test "$(git rev-parse HEAD)" = "$SRC"
-          git diff --exit-code --quiet HEAD
+        with:
+          name: dependency-review
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: error
+          retention-days: 2
