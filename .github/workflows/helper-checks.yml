@@ -485,7 +485,7 @@ jobs:
           run_test bun scripts/test-assistant-steering.ts
           run_test bun scripts/test-assistant-steering-history.ts
           run_test bun scripts/test-pi-assistant-lifecycle.ts
-          run_test node scripts/test-assistant-request-persistence.mjs --titles
+          run_test node scripts/test-assistant-request-persistence.mjs test-assistant-title-prompts.ts
           run_test bun scripts/test-assistant-user-input-restart.ts
           run_test npm run test:assistant-history
           run_test npm run test:assistant-switching
@@ -504,6 +504,7 @@ jobs:
             run_test node scripts/test-accessory-browser-sync.mjs
             run_test npm run test:developer-workflow
             run_test npm run test:assistant-inspector-browser
+            run_test npm run test:reasoning-options
           fi
           exit $fail
 
@@ -1694,6 +1695,19 @@ jobs:
                   for (const [width,height] of [[1240,820],[930,720]]) {
                       win.setContentSize(width,height)
                       await wait(450)
+                      const actual = await contents.executeJavaScript(`(() => {
+                          const control = document.querySelector('.assistant-composer-footer-model-summary')?.closest('button')
+                          const label = control?.querySelector('.assistant-composer-footer-model-label')
+                          return { title: control?.title, accessible: control?.getAttribute('aria-label'),
+                              labelVisible: !!label && label.getBoundingClientRect().width > 0 && getComputedStyle(label).visibility !== 'hidden' }
+                      })()`)
+                      const want = fixture(samples.at(-1).idx)
+                      console.log('PERF_COMPACT', JSON.stringify({ name: process.env.QA_FRAME, width, ...actual }))
+                      if (process.env.QA_FRAME === 'trial') {
+                          assert.equal(actual.labelVisible, width === 1240)
+                          assert.equal(actual.title, actual.accessible)
+                          for (const label of [want.label, want.effortLabel, want.speed || 'Standard']) assert.ok(actual.title.includes(label), actual.title)
+                      }
                       const image = await contents.capturePage()
                       assert.ok(!image.isEmpty())
                       writeFileSync(join(__dirname,'evidence',process.env.QA_FRAME+'-'+width+'.png'), image.toPNG(),{flag:'wx'})
