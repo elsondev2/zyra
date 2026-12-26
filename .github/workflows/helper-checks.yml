@@ -2557,12 +2557,12 @@ jobs:
           git diff --check
           test "$(git diff --name-only HEAD)" = 'desktop/scripts/test-packaged-runtime-contract.ts'
   verifydeps:
-    name: Reproduce nested dependency validation (${{ matrix.os }})
+    name: Trace physical installation selection (${{ matrix.os }})
     if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'deps' && inputs.source_sha == '1fe6b1616a474a5b9673ce59bfe3ffa1de0c1d7d'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04]
+        os: [ubuntu-24.04, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 55
     permissions:
@@ -2615,75 +2615,41 @@ jobs:
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
           npm --prefix desktop ci --no-audit --no-fund
-      - name: Prepare a disposable native session
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          test -f desktop/node_modules/electron/dist/chrome-sandbox
-          test ! -L desktop/node_modules/electron/dist/chrome-sandbox
-          sudo chown root:root desktop/node_modules/electron/dist/chrome-sandbox
-          sudo chmod 4755 desktop/node_modules/electron/dist/chrome-sandbox
-          sudo apt-get update -qq
-          sudo apt-get install --no-install-recommends -y gnome-keyring libsecret-1-0 libglib2.0-bin
-          Xvfb :91 -screen 0 1600x1000x24 -ac -nolisten tcp > "$RUNNER_TEMP/xvfb.log" 2>&1 &
-          echo 'DISPLAY=:91' >> "$GITHUB_ENV"
-      - name: Trace the exact installed graph before changing any selection
-        shell: bash
-        working-directory: desktop
-        run: |
-          npm --version
-          npm ls minimatch --all || true
-          npm explain minimatch | head -n 60
-          for i in 1 2 3 4; do
-            npm ls --all > "$RUNNER_TEMP/prior-$i.txt" || grep -F 'invalid:' "$RUNNER_TEMP/prior-$i.txt"
-          done
-          node - <<'JS'
-          const fs=require('node:fs')
-          const packages=require('./package-lock.json').packages
-          for(const [k,v] of Object.entries(packages)) if(v.dependencies?.minimatch){
-            const p=JSON.parse(fs.readFileSync(k+'/package.json','utf8'))
-            const path=require.resolve('minimatch',{paths:[require('node:path').resolve(k)]})
-            console.log(k,v.dependencies.minimatch,p.dependencies.minimatch,require('node:path').relative(process.cwd(),path))
-          }
-          JS
-      - name: Compare exact and bounded version selectors with clean physical installs
+      - name: Verify override rules against the tree after real install scripts
         shell: bash
         working-directory: desktop
         run: |
           python - <<'PY'
           from pathlib import Path
           import json,subprocess as sp,os,re
-          def resolve(d,cmd):
-              result=sp.run(['npm',*cmd],cwd=d,capture_output=True,text=True)
-              rows=[s[:220] for s in (result.stdout+result.stderr).splitlines() if re.search('invalid:|problem|error|Missing:|missing:',s,re.I)]
-              print('check',cmd[0],result.returncode,rows[:8],flush=True)
+          p=Path('package.json')
+          before=p.read_bytes()
+          installed=Path('package-lock.json').read_bytes()
+          def audit(tag,cmd):
+              result=sp.run(['npm',*cmd],capture_output=True,text=True)
+              rows=list(dict.fromkeys([s.split('invalid:')[-1][:120].strip() for s in result.stdout.splitlines() if 'invalid:' in s]))
+              print(tag,result.returncode,rows[:3],flush=True)
               return result.returncode==0
-          for i,selectors in enumerate([['minimatch@>=7 <11.0.8'],['minimatch@>=7 <12'],['minimatch@^9','minimatch@^10'],['minimatch@>=9'],['minimatch@^9 || ^10 || ^11']]):
-              print('Selectors',selectors,flush=True)
-              p=Path(os.environ['RUNNER_TEMP'])/('probe'+str(i))
-              p.mkdir()
-              original=json.loads(Path('package.json').read_bytes())
-              original['overrides'].pop('minimatch@>=7 <11.0.8')
-              for x in selectors:original['overrides'][x]='11.0.27'
-              (p/'package.json').write_text(json.dumps(original))
-              base=Path('package-lock.json').read_bytes()
-              (p/'package-lock.json').write_bytes(base)
-              if not resolve(p,['ci','--ignore-scripts','--no-fund','--no-audit','--engine-strict','--prefer-offline']):continue
-              assert base==(p/'package-lock.json').read_bytes()
-              for _ in range(3):resolve(p,['ls','--all'])
-              resolve(p,['audit','--audit-level=low'])
+          pin='11.0.27'
+          try:
+              found=[]
+              for i,patch in enumerate([{}, {'minimatch@>=7 <12':pin},{'minimatch@^9':pin,'minimatch@^10':pin},{'minimatch@>=9':pin},{'minimatch@^9 || ^10 || ^11':pin},{'minimatch@>=7 <11.0.8':pin,'@electron/universal':{'minimatch@^9.0.3':pin}},{'app-builder-lib':{'semver':'7.8.6','minimatch@^10':pin},'@electron/universal':{'minimatch@^9':pin}},{'app-builder-lib':{'semver':'7.8.6','minimatch@>=7 <11.0.8':pin,'@electron/universal':{'minimatch@^9':pin}}},{'minimatch@>=7 <11.0.8':pin,'semver@7.7.4':'7.8.6','app-builder-lib':None}]):
+                  data=json.loads(before)
+                  o=data['overrides']
+                  if i:
+                      o.pop('minimatch@>=7 <11.0.8')
+                      o.update(patch)
+                      if o.get('app-builder-lib') is None:o.pop('app-builder-lib')
+                      p.write_text(json.dumps(data))
+                  print('Candidate',i,patch,flush=True)
+                  if audit('FULL',['ls','--all']) and audit('MM',['ls','minimatch','--all']) and audit('PROD',['ls','--omit=dev','--all']):
+                      found.append(i)
+              print('Compatible outcomes',found,flush=True)
+              assert found
+          finally:
+              p.write_bytes(before)
+              assert Path('package-lock.json').read_bytes()==installed
           PY
-      - name: Exercise the published Electron Vite CLI and live preview configuration
-        shell: bash
-        run: |
-          node --check desktop/scripts/maint/dev-runner.mjs
-          node --check scripts/preview/local.mjs
-          node desktop/node_modules/electron-vite/bin/electron-vite.js --version
-          node -e "const assert=require('node:assert/strict'),fs=require('node:fs');const p=require('./desktop/node_modules/electron-vite/package.json');assert.equal(p.bin['electron-vite'].replace(/^\.\//,''),'bin/electron-vite.js');assert(fs.existsSync('desktop/node_modules/electron-vite/'+p.bin['electron-vite']))"
-          ZYRA_TEST_LOCAL_RUNTIME=1 ZYRA_TEST_LOCAL_ELECTRON=1 node --test --test-reporter=tap scripts/preview/local.test.mjs > "$RUNNER_TEMP/preview-local.log" || { cat "$RUNNER_TEMP/preview-local.log"; exit 1; }
-          cat "$RUNNER_TEMP/preview-local.log"
-          grep -E '^# fail 0[[:space:]]*$' "$RUNNER_TEMP/preview-local.log"
-          grep -E '^# skipped 0[[:space:]]*$' "$RUNNER_TEMP/preview-local.log"
       - name: Confirm the tested version is unchanged
         if: ${{ !cancelled() }}
         shell: bash
