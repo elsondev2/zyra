@@ -2686,8 +2686,9 @@ jobs:
           p.write_text(updated)
           PY
           node --check scripts/generate-third-party-licenses.mjs
-          npm run licenses:generate
-          npm run licenses:check
+          for script in licenses:generate licenses:check; do
+            npm run "$script" || { sleep 5 && npm run "$script"; } || { sleep 15 && npm run "$script"; }
+          done
           grep -q 'Zyra mobile gateway' THIRD_PARTY_LICENSES.txt
           grep -q 'Zyra browser extension' THIRD_PARTY_LICENSES.txt
           for dir in . desktop mobile/gateway extensions/zyra-browser-control; do
