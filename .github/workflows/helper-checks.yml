@@ -649,26 +649,30 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.9
-      - name: Compile both Electron bundles
+      - name: Install both dependency sets
         shell: bash
-        env:
-          NODE_OPTIONS: --max-old-space-size=6144
         run: |
           for version in base trial; do
             (
               cd "$version"
               npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
               npm --prefix desktop ci --no-audit --no-fund --prefer-offline
-              npm --prefix desktop run build
-              test -f desktop/out/renderer/index.html
-              test -f desktop/out/preload/index.cjs
             )
           done
-      - name: Write synthetic fixture and probe outside both checkouts
+      - name: Write synthetic backend and preflight outside both checkouts
         shell: bash
         run: |
           mkdir probe
           cat > probe/backend.ts <<'ZYRA_CODE'
+          import shared from './shared.cjs'
+          shared.assertHosted()
+          const { serve } = await import('./fixture.ts')
+          await serve(Number(process.argv[2]))
+          ZYRA_CODE
+      - name: Write isolated probe module
+        shell: bash
+        run: |
+          cat > probe/fixture.ts <<'ZYRA_CODE'
           import assert from 'node:assert/strict'
           import fs from 'node:fs'
           import { join } from 'node:path'
@@ -676,190 +680,291 @@ jobs:
           import { mock } from 'bun:test'
           import shared from './shared.cjs'
 
-          shared.assertHosted()
-          const root = process.cwd()
-          const sandbox = process.env.HOME!
-          const initial = Number(process.argv[2])
-          assert.ok(Number.isInteger(initial) && initial >= 0 && initial < 8)
-          const load = (file: string) => import(pathToFileURL(join(root, file)).href)
-          const main = (name: string) => load('desktop/src/main/assistant/' + name + '.ts')
-          const noop = () => {}
-          globalThis.fetch = async () => { throw Error('Network unavailable in probe') }
-          mock.module('electron', () => ({
-              app: { getPath: () => sandbox, isReady: () => true, on: noop, once: noop },
-              BrowserWindow: class { static getAllWindows() { return [] } static fromWebContents() { return null } },
-              screen: { getAllDisplays: () => [], getPrimaryDisplay: () => ({ bounds: { x: 0, y: 0, width: 1240, height: 820 } }) },
-              nativeImage: { createFromBuffer: () => ({ isEmpty: () => true }) }, webContents: { fromId: () => null },
-              safeStorage: { isEncryptionAvailable: () => false }, shell: { openExternal: noop, openPath: async () => '' },
-              globalShortcut: { register: () => true, unregisterAll: noop }
-          }))
+          export async function serve(initial: number) {
+              const root = process.cwd()
+              const sandbox = process.env.HOME!
+              assert.ok(Number.isInteger(initial) && initial >= 0 && initial < 8)
+              const load = (file: string) => import(pathToFileURL(join(root, file)).href)
+              const main = (name: string) => load('desktop/src/main/assistant/' + name + '.ts')
+              const noop = () => {}
+              globalThis.fetch = async () => { throw Error('Network unavailable in probe') }
+              const fakeElectron = {
+                  app: { getPath: () => sandbox, isReady: () => true, on: noop, once: noop },
+                  BrowserWindow: class { static getAllWindows() { return [] } static fromWebContents() { return null } },
+                  screen: { getAllDisplays: () => [], getPrimaryDisplay: () => ({ bounds: { x: 0, y: 0, width: 1240, height: 820 } }) },
+                  nativeImage: { createFromBuffer: () => ({ isEmpty: () => true }) }, webContents: { fromId: () => null },
+                  safeStorage: { isEncryptionAvailable: () => false }, shell: { openExternal: noop, openPath: async () => '' },
+                  globalShortcut: { register: () => true, unregisterAll: noop }
+              }
+              // The test harness lives outside each source checkout. Resolve the same
+              // concrete module as service.ts, even when Bun cannot resolve bare imports here.
+              const electronFile = Bun.resolveSync('electron', join(root, 'desktop'))
+              mock.module(electronFile, () => fakeElectron)
+              assert.equal((await import(pathToFileURL(electronFile).href)).app, fakeElectron.app)
+              const { AssistantService } = await main('service')
+              const { CanonicalHistoryRefreshTracker } = await main('canonical-history-refresh-policy')
+              const { CanonicalMessagePhaseRecovery } = await main('canonical-message-phase-recovery')
+              const { ZyraAgentServer } = await load('src/agent-server/server.mjs')
+              const { CanonicalChatCatalog } = await load('src/agent-server/catalog.mjs')
+              const { createAssistantLongHistoryFixture } = await load('desktop/scripts/fixtures/assistant-long-history-fixture.ts')
+              const { initializeAssistantPersistenceSchema, readAssistantMetaValue } = await main('persistence-utils')
+              const { replaceAssistantSnapshot, upsertAssistantMeta, persistAssistantEvent } = await main('persistence-write')
+              const { readAssistantHistoryPage, readAssistantThreadDetail } = await main('persistence-history')
+              const { parseAssistantCanonicalHistoryWindow } = await main('canonical-history-window')
+              const { default: initSqlJs } = await load('desktop/node_modules/sql.js/dist/sql-asm.js')
+              const SQL = await initSqlJs()
+              const db = new SQL.Database()
+              initializeAssistantPersistenceSchema(db)
 
-          const { AssistantService } = await main('service')
-          const { CanonicalHistoryRefreshTracker } = await main('canonical-history-refresh-policy')
-          const { CanonicalMessagePhaseRecovery } = await main('canonical-message-phase-recovery')
-          const { ZyraAgentServer } = await load('src/agent-server/server.mjs')
-          const { CanonicalChatCatalog } = await load('src/agent-server/catalog.mjs')
-          const { createAssistantLongHistoryFixture } = await load('desktop/scripts/fixtures/assistant-long-history-fixture.ts')
-          const { initializeAssistantPersistenceSchema, readAssistantMetaValue } = await main('persistence-utils')
-          const { replaceAssistantSnapshot, upsertAssistantMeta, persistAssistantEvent } = await main('persistence-write')
-          const { readAssistantHistoryPage, readAssistantThreadDetail } = await main('persistence-history')
-          const { parseAssistantCanonicalHistoryWindow } = await main('canonical-history-window')
-          const { default: initSqlJs } = await load('desktop/node_modules/sql.js/dist/sql-asm.js')
-          const SQL = await initSqlJs()
-          const db = new SQL.Database()
-          initializeAssistantPersistenceSchema(db)
-
-          // Canonical files contain settings, followed by either an ordinary or a large tool result.
-          // A separate catalog instance reopens the persisted index, as after a server restart.
-          const cases = Array.from({ length: 8 }, (_, i) => shared.fixture(i))
-          const cwd = join(sandbox, 'project')
-          const dir = join(cwd, '.zyra', 'sessions')
-          fs.mkdirSync(dir, { recursive: true })
-          const now = Date.now() - 60_000
-          for (const f of cases) {
-              const rows: any[] = []
-              const add = (row: any) => rows.push(JSON.stringify({ id: 'item-' + rows.length,
-                  timestamp: new Date(now - 500 + rows.length).toISOString(), ...row }))
-              add({ type: 'session', id: f.id, cwd, version: 3 })
-              add({ type: 'custom', customType: 'zyra.chat-config.v1', data: {
-                  model: f.model, thinking: f.effort, runtimeMode: f.mode, codexServiceTier: f.tier
-              } })
-              const msg = (role: string, content: any[], meta: object = {}) =>
-                  add({ type: 'message', message: { role, content, timestamp: now - 500 + rows.length, ...meta } })
-              const model = { provider: 'openai-codex', model: f.model.split('/')[1] }
-              for (let turn = 1; turn <= f.turns; turn++) {
-                  msg('user', [{ type: 'text', text: 'Inspect fixture turn ' + turn + '.' }])
-                  const id = 'check-' + turn
-                  msg('assistant', [{ type: 'toolCall', id, name: 'read', arguments: { path: 'fixture.txt' } }],
-                      { ...model, stopReason: 'toolUse' })
-                  msg('toolResult', [{ type: 'text', text: f.long && turn === 2 ? 'x'.repeat(2 * 1024 * 1024) : 'ok' }],
-                      { toolName: 'read', toolCallId: id, isError: false })
-                  msg('assistant', [{ type: 'text', text: turn === f.turns ? f.final : 'Check ' + turn + ' passed.' }],
-                      { ...model, stopReason: 'stop' })
-              }
-              fs.writeFileSync(join(dir, f.id + '.jsonl'), rows.join('\n') + '\n', { flag: 'wx' })
-          }
-          const options = { root, stateDirectory: join(sandbox, 'state'), channel: 'perf' }
-          const catalog = new CanonicalChatCatalog(options)
-          catalog.registerProject(cwd)
-          await catalog.index.listProjects([cwd])
-          await catalog.index.closeModelBackfill()
-          const server = new ZyraAgentServer({ ...options, createWorker() { throw Error('Unexpected worker') } })
-          const base = createAssistantLongHistoryFixture(cases[0].turns, 64)
-          const prototype = base.sessions[0]
-          const original = prototype.threads[0]
-          const windows = new Map()
-          const full = cases.map(f => {
-              const stored = server.catalog.index.get(f.id)
-              assert.equal(stored.canonicalChatId, f.id)
-              const modifiedAt = new Date(stored.modifiedAt).toISOString()
-              const entryCount = stored.entryCount
-              assert.ok(Number.isSafeInteger(entryCount) && entryCount > 0)
-              windows.set(f.thread, { before: null, hasOlder: false, entryCount, modifiedAt })
-              const tag = (item: any) => ({ ...item, id: f.thread + '-' + item.id, turnId: f.thread + '-' + item.turnId })
-              const thread = {
-                  ...original, id: f.thread, providerThreadId: f.id, cwd,
-                  model: 'fixture/stale', runtimeMode: 'approval-required', thinking: 'low', state: 'idle',
-                  canonicalHistoryModifiedAt: modifiedAt, canonicalHistoryEntryCount: entryCount,
-                  lastSeenCompletedTurnId: f.thread + '-' + original.lastSeenCompletedTurnId,
-                  createdAt: new Date(now - 3_600_000).toISOString(), updatedAt: new Date(now - 10_000 + f.index * 1000).toISOString(),
-                  messages: original.messages.map((m: any) => {
-                      const n = Number(m.id.split('-').at(-1))
-                      return m.role === 'assistant'
-                          ? { ...tag(m), phase: 'final_answer', text: n === f.turns ? f.final : 'Check ' + n + ' passed.' }
-                          : { ...tag(m), text: 'Inspect fixture turn ' + n + '.' }
-                  }),
-                  activities: original.activities.map(tag), proposedPlans: []
-              }
-              return { ...prototype, id: f.session, title: f.title, activeThreadId: thread.id, settled: false,
-                  projectPath: cwd, workingRoot: cwd, createdAt: thread.createdAt, updatedAt: thread.updatedAt,
-                  threadIds: [thread.id], threads: [thread] }
-          })
-          const knownModels = cases.slice(0, 2).map((f, i) => ({ id: f.model, label: f.label, provider: 'openai-codex',
-              serviceTiers: i ? ['fast'] : ['fast', 'ultrafast'], supportedEfforts: ['low', 'high'], inputModes: ['text'] }))
-          const seed = { ...base, knownModels, snapshotSequence: 8, selectedSessionId: cases[initial].session, sessions: full }
-          replaceAssistantSnapshot(db, seed)
-          for (const [id, w] of windows) upsertAssistantMeta(db, 'canonicalHistoryWindow:' + id, JSON.stringify(w))
-          const sessions = full.map(s => ({ ...s, threads: [{ ...s.threads[0], messages: [], activities: [] }] })).reverse()
-          const state = { snapshot: { ...seed, sessions }, events: [] }
-          const service = Object.create(AssistantService.prototype)
-          const stats = { catalog: [] as number[], detail: [] as number[], reads: 0, selected: 0 }
-          const timed = (list: number[], fn: () => any) => {
-              const start = performance.now()
-              const result = fn()
-              list.push(performance.now() - start)
-              return result
-          }
-          const send = (o: any) => process.stdout.write(JSON.stringify(o) + '\n')
-          const runtime = {
-              disconnect: noop, hasSession: () => false,
-              async getCanonicalChat(session: string, project: string, composerConfiguration: boolean) {
-                  const start = performance.now()
-                  const { chat } = await server.handleRequest({ surface: 'desktop' }, 'catalog.get',
-                      { session, project, allProjects: true, composerConfiguration })
-                  stats.catalog.push(performance.now() - start)
-                  return chat
-              }
-          }
-          const persistence = {
-              appendEvent: (event: any, snapshot: any) => persistAssistantEvent(db, event, snapshot),
-              readHistoryPage: (input: any) => timed(stats.detail, () => readAssistantHistoryPage(db, input)),
-              readThreadDetail: (id: string) => timed(stats.detail, () => readAssistantThreadDetail(db, id)),
-              readCanonicalHistoryWindow: (id: string) => {
-                  stats.reads++
-                  return parseAssistantCanonicalHistoryWindow(JSON.parse(readAssistantMetaValue(db, 'canonicalHistoryWindow:' + id)))
-              }
-          }
-          // Never start a provider, attach to a live runtime, or submit a prompt. Settings must
-          // arrive through catalog.get and the ordered settings event, without worker fallback.
-          Object.assign(service, {
-              state, runtime, persistence, ensureReady: async () => {}, getSessionRuntimeCwd: () => cwd,
-              navigationSelectionGeneration: 0, pendingSelectionSyncs: new Map(),
-              canonicalHistoryRefresh: new CanonicalHistoryRefreshTracker(), canonicalMessagePhaseRecovery: new CanonicalMessagePhaseRecovery(),
-              canonicalHistoryState: new Map(), canonicalHistoryLoadPromises: new Map(),
-              pendingBroadcastEvents: [], subscribers: new Set(),
-              externalEventSubscribers: new Set([(payload: any) => {
-                  for (const event of (payload.events || [payload.event])) send({ event })
-              }]),
-              connectSessionRuntime: async () => { await new Promise(() => {}) },
-              actionDeps: { runtime, getSnapshot: () => state.snapshot, appendEvent: (...args: any[]) => service.appendEvent(...args),
-                  ensureReady: async () => {} }
-          })
-
-          async function respond({ id, name, args }: { id: number, name: string, args: any[] }) {
-              if (name === 'stop') {
-                  db.close()
-                  clearTimeout(server.settlementTimer)
-                  server.memoryQueue.dispose()
-                  server.externalTools.dispose()
-                  await server.catalog.index.closeModelBackfill()
-                  process.exit(0)
-              }
-              try {
-                  if (name === 'selectSession') stats.selected++
-                  if (!['init', 'stats', 'getHistoryPage', 'getThreadDetailBootstrap', 'selectedConfigurationSequence', 'selectSession'].includes(name)) {
-                      throw Error('Unknown method')
+              // Canonical files contain settings, followed by either an ordinary or a large tool result.
+              // A separate catalog instance reopens the persisted index, as after a server restart.
+              const cases = Array.from({ length: 8 }, (_, i) => shared.fixture(i))
+              const cwd = join(sandbox, 'project')
+              const dir = join(cwd, '.zyra', 'sessions')
+              fs.mkdirSync(dir, { recursive: true })
+              const now = Date.now() - 60_000
+              for (const f of cases) {
+                  const rows: any[] = []
+                  const add = (row: any) => rows.push(JSON.stringify({ id: 'item-' + rows.length,
+                      timestamp: new Date(now - 500 + rows.length).toISOString(), ...row }))
+                  add({ type: 'session', id: f.id, cwd, version: 3 })
+                  add({ type: 'custom', customType: 'zyra.chat-config.v1', data: {
+                      model: f.model, thinking: f.effort, runtimeMode: f.mode, codexServiceTier: f.tier
+                  } })
+                  const msg = (role: string, content: any[], meta: object = {}) =>
+                      add({ type: 'message', message: { role, content, timestamp: now - 500 + rows.length, ...meta } })
+                  const model = { provider: 'openai-codex', model: f.model.split('/')[1] }
+                  for (let turn = 1; turn <= f.turns; turn++) {
+                      msg('user', [{ type: 'text', text: 'Inspect fixture turn ' + turn + '.' }])
+                      const id = 'check-' + turn
+                      msg('assistant', [{ type: 'toolCall', id, name: 'read', arguments: { path: 'fixture.txt' } }],
+                          { ...model, stopReason: 'toolUse' })
+                      msg('toolResult', [{ type: 'text', text: f.long && turn === 2 ? 'x'.repeat(2 * 1024 * 1024) : 'ok' }],
+                          { toolName: 'read', toolCallId: id, isError: false })
+                      msg('assistant', [{ type: 'text', text: turn === f.turns ? f.final : 'Check ' + turn + ' passed.' }],
+                          { ...model, stopReason: 'stop' })
                   }
-                  const result = name === 'init' ? state.snapshot : name === 'stats' ? stats : await service[name](...args)
-                  send({ id, result })
-              } catch (error) {
-                  send({ id, error: String(error).slice(0, 200) })
+                  fs.writeFileSync(join(dir, f.id + '.jsonl'), rows.join('\n') + '\n', { flag: 'wx' })
               }
-          }
-          send({ ready: true })
-          let text = ''
-          const decoder = new TextDecoder()
-          for await (const chunk of Bun.stdin.stream()) {
-              text += decoder.decode(chunk, { stream: true })
-              while (text.includes('\n')) {
-                  const n = text.indexOf('\n')
-                  const raw = text.slice(0, n)
-                  text = text.slice(n + 1)
-                  void respond(JSON.parse(raw))
+              const options = { root, stateDirectory: join(sandbox, 'state'), channel: 'perf' }
+              const catalog = new CanonicalChatCatalog(options)
+              catalog.registerProject(cwd)
+              await catalog.index.listProjects([cwd])
+              await catalog.index.closeModelBackfill()
+              const server = new ZyraAgentServer({ ...options, createWorker() { throw Error('Unexpected worker') } })
+              const base = createAssistantLongHistoryFixture(cases[0].turns, 64)
+              const prototype = base.sessions[0]
+              const original = prototype.threads[0]
+              const windows = new Map()
+              const full = cases.map(f => {
+                  const stored = server.catalog.index.get(f.id)
+                  assert.equal(stored.canonicalChatId, f.id)
+                  const modifiedAt = new Date(stored.modifiedAt).toISOString()
+                  const entryCount = stored.entryCount
+                  assert.ok(Number.isSafeInteger(entryCount) && entryCount > 0)
+                  windows.set(f.thread, { before: null, hasOlder: false, entryCount, modifiedAt })
+                  const tag = (item: any) => ({ ...item, id: f.thread + '-' + item.id, turnId: f.thread + '-' + item.turnId })
+                  const thread = {
+                      ...original, id: f.thread, providerThreadId: f.id, cwd,
+                      model: 'fixture/stale', runtimeMode: 'approval-required', thinking: 'low', state: 'idle',
+                      canonicalHistoryModifiedAt: modifiedAt, canonicalHistoryEntryCount: entryCount,
+                      lastSeenCompletedTurnId: f.thread + '-' + original.lastSeenCompletedTurnId,
+                      createdAt: new Date(now - 3_600_000).toISOString(), updatedAt: new Date(now - 10_000 + f.index * 1000).toISOString(),
+                      messages: original.messages.map((m: any) => {
+                          const n = Number(m.id.split('-').at(-1))
+                          return m.role === 'assistant'
+                              ? { ...tag(m), phase: 'final_answer', text: n === f.turns ? f.final : 'Check ' + n + ' passed.' }
+                              : { ...tag(m), text: 'Inspect fixture turn ' + n + '.' }
+                      }),
+                      activities: original.activities.map(tag), proposedPlans: []
+                  }
+                  return { ...prototype, id: f.session, title: f.title, activeThreadId: thread.id, settled: false,
+                      projectPath: cwd, workingRoot: cwd, createdAt: thread.createdAt, updatedAt: thread.updatedAt,
+                      threadIds: [thread.id], threads: [thread] }
+              })
+              const knownModels = cases.slice(0, 2).map((f, i) => ({ id: f.model, label: f.label, provider: 'openai-codex',
+                  serviceTiers: i ? ['fast'] : ['fast', 'ultrafast'], supportedEfforts: ['low', 'high'], inputModes: ['text'] }))
+              const seed = { ...base, knownModels, snapshotSequence: 8, selectedSessionId: cases[initial].session, sessions: full }
+              replaceAssistantSnapshot(db, seed)
+              for (const [id, w] of windows) upsertAssistantMeta(db, 'canonicalHistoryWindow:' + id, JSON.stringify(w))
+              const sessions = full.map(s => ({ ...s, threads: [{ ...s.threads[0], messages: [], activities: [] }] })).reverse()
+              const state = { snapshot: { ...seed, sessions }, events: [] }
+              const service = Object.create(AssistantService.prototype)
+              const stats = { catalog: [] as number[], detail: [] as number[], reads: 0, selected: 0 }
+              const timed = (list: number[], fn: () => any) => {
+                  const start = performance.now()
+                  const result = fn()
+                  list.push(performance.now() - start)
+                  return result
               }
+              const send = (o: any) => process.stdout.write(JSON.stringify(o) + '\n')
+              const runtime = {
+                  disconnect: noop, hasSession: () => false,
+                  async getCanonicalChat(session: string, project: string, composerConfiguration: boolean) {
+                      const start = performance.now()
+                      const { chat } = await server.handleRequest({ surface: 'desktop' }, 'catalog.get',
+                          { session, project, allProjects: true, composerConfiguration })
+                      stats.catalog.push(performance.now() - start)
+                      return chat
+                  }
+              }
+              const persistence = {
+                  appendEvent: (event: any, snapshot: any) => persistAssistantEvent(db, event, snapshot),
+                  readHistoryPage: (input: any) => timed(stats.detail, () => readAssistantHistoryPage(db, input)),
+                  readThreadDetail: (id: string) => timed(stats.detail, () => readAssistantThreadDetail(db, id)),
+                  readCanonicalHistoryWindow: (id: string) => {
+                      stats.reads++
+                      return parseAssistantCanonicalHistoryWindow(JSON.parse(readAssistantMetaValue(db, 'canonicalHistoryWindow:' + id)))
+                  }
+              }
+              // Never start a provider, attach to a live runtime, or submit a prompt. Settings must
+              // arrive through catalog.get and the ordered settings event, without worker fallback.
+              Object.assign(service, {
+                  state, runtime, persistence, ensureReady: async () => {}, getSessionRuntimeCwd: () => cwd,
+                  navigationSelectionGeneration: 0, pendingSelectionSyncs: new Map(),
+                  canonicalHistoryRefresh: new CanonicalHistoryRefreshTracker(), canonicalMessagePhaseRecovery: new CanonicalMessagePhaseRecovery(),
+                  canonicalHistoryState: new Map(), canonicalHistoryLoadPromises: new Map(),
+                  pendingBroadcastEvents: [], subscribers: new Set(),
+                  externalEventSubscribers: new Set([(payload: any) => {
+                      for (const event of (payload.events || [payload.event])) send({ event })
+                  }]),
+                  connectSessionRuntime: async () => { await new Promise(() => {}) },
+                  actionDeps: { runtime, getSnapshot: () => state.snapshot, appendEvent: (...args: any[]) => service.appendEvent(...args),
+                      ensureReady: async () => {} }
+              })
+
+              async function respond({ id, name, args }: { id: number, name: string, args: any[] }) {
+                  if (name === 'stop') {
+                      db.close()
+                      clearTimeout(server.settlementTimer)
+                      server.memoryQueue.dispose()
+                      server.externalTools.dispose()
+                      await server.catalog.index.closeModelBackfill()
+                      process.exit(0)
+                  }
+                  try {
+                      if (name === 'selectSession') stats.selected++
+                      if (!['init', 'stats', 'getHistoryPage', 'getThreadDetailBootstrap', 'selectedConfigurationSequence', 'selectSession'].includes(name)) {
+                          throw Error('Unknown method')
+                      }
+                      const result = name === 'init' ? state.snapshot : name === 'stats' ? stats : await service[name](...args)
+                      send({ id, result })
+                  } catch (error) {
+                      send({ id, error: String(error).slice(0, 200) })
+                  }
+              }
+              send({ ready: true })
+              let text = ''
+              const decoder = new TextDecoder()
+              for await (const chunk of Bun.stdin.stream()) {
+                  text += decoder.decode(chunk, { stream: true })
+                  while (text.includes('\n')) {
+                      const n = text.indexOf('\n')
+                      const raw = text.slice(0, n)
+                      text = text.slice(n + 1)
+                      void respond(JSON.parse(raw))
+                  }
+              }
+
           }
           ZYRA_CODE
       - name: Write isolated probe module
+        shell: bash
+        run: |
+          cat > probe/preflight.cjs <<'ZYRA_CODE'
+          'use strict'
+          const assert = require('node:assert/strict')
+          const { spawn } = require('node:child_process')
+          const { createInterface } = require('node:readline')
+          const { fixture } = require('./shared.cjs')
+
+          // Exercise the synthetic protocol in both checkouts before compiling either renderer.
+          module.exports = async function preflight(root, env, args, version) {
+              const child = spawn(env.QA_BUN_EXE, args, { cwd: root, env, stdio: ['pipe', 'pipe', 'inherit'],
+                  windowsHide: true, timeout: 120000 })
+              const exit = new Promise((resolve, reject) => { child.on('error', reject); child.on('exit', resolve) })
+              const line = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
+              const events = []
+              let seq = 0
+              async function receive(id) {
+                  while (true) {
+                      const raw = await line.next()
+                      assert.equal(raw.done, false, 'Probe closed unexpectedly before ' + id)
+                      let msg
+                      try { msg = JSON.parse(raw.value) } catch { continue }
+                      if (id === 0 && msg.ready) return
+                      if (msg.event) { events.push(msg.event); continue }
+                      if (msg.id !== id) continue
+                      assert.equal(msg.error, undefined, msg.error)
+                      return msg.result
+                  }
+              }
+              function call(name, ...args) {
+                  const id = ++seq
+                  child.stdin.write(JSON.stringify({ id, name, args }) + '\n')
+                  return receive(id)
+              }
+              try {
+                  await receive(0)
+                  for (const i of [7, 6, 4, 1, 3, 0, 2, 5]) {
+                      const f = fixture(i)
+                      if (i !== 7) await call('selectSession', f.session)
+                      const confirmed = await call('selectedConfigurationSequence', f.session, f.thread)
+                      assert.ok(Number.isInteger(confirmed))
+                      const state = await call('init')
+                      assert.equal(state.selectedSessionId, f.session)
+                      const t = state.sessions.find(s => s.id === f.session).threads[0]
+                      assert.deepEqual([t.model, t.thinking, t.codexServiceTier, t.runtimeMode], [f.model, f.effort, f.tier, f.mode])
+                      assert.ok(events.some(event => event.threadId === t.id && event.type === 'thread.updated'))
+                      const result = await call('getThreadDetailBootstrap', t.id)
+                      const end = result.detail.history.messages.at(-1)
+                      assert.equal(end.text, f.final)
+                      assert.equal(end.id, f.thread + '-fixture-assistant-' + f.turns)
+                  }
+                  const stats = await call('stats')
+                  assert.ok(stats.catalog.length >= 8 && stats.detail.length >= 8 && stats.reads >= 8)
+                  console.log('PERF_UI_PREFLIGHT', version, 'all eight saved configurations and final replies verified')
+              } finally {
+                  if (child.exitCode == null && child.stdin.writable) child.stdin.end(JSON.stringify({ id: ++seq, name: 'stop', args: [] }) + '\n')
+                  await exit
+              }
+              assert.equal(child.exitCode, 0)
+          }
+          ZYRA_CODE
+      - name: Write isolated probe module
+        shell: bash
+        run: |
+          cat > probe/shared.cjs <<'ZYRA_CODE'
+          'use strict'
+
+          // Test-only values. Keep the expected labels independent of application formatters.
+          function fixture(index) {
+              const sol = index % 2 === 0
+              const [mode, permission] = [
+                  ['auto-review', 'Auto'], ['approval-required', 'Supervised'],
+                  ['edits-only', 'Edits'], ['full-access', 'Full']
+              ][index % 4]
+              const tier = index === 3 || index === 4 ? 'default' : sol ? 'ultrafast' : 'priority'
+              return {
+                  index, long: index % 4 >= 2, id: 'bench-' + index,
+                  title: 'Studio ' + index, thread: 'tab-' + index, session: 'page-' + index,
+                  model: sol ? 'openai-codex/gpt-6.2-sol' : 'openai-codex/gpt-6.3-astra',
+                  label: sol ? 'GPT-6.2-Sol' : 'GPT-6.3-Astra',
+                  effort: sol ? 'high' : 'low', effortLabel: sol ? 'High' : 'Light',
+                  mode, permission, tier, speed: tier === 'default' ? '' : sol ? 'Ultra Fast' : 'Fast',
+                  turns: 40, final: 'All checks passed in workspace ' + index + '.'
+              }
+          }
+
+          function assertHosted() {
+              const { GITHUB_ACTIONS, GITHUB_REPOSITORY, GITHUB_REF, RUNNER_OS } = process.env
+              if (GITHUB_ACTIONS !== 'true' || GITHUB_REPOSITORY !== 'elsondev2/zyra' ||
+                  GITHUB_REF !== 'refs/heads/checks/zyra-dec26-perf' || RUNNER_OS !== 'Windows' ||
+                  process.platform !== 'win32') throw Error('Only for the isolated hosted Windows worker')
+          }
+          module.exports = { fixture, assertHosted }
+          ZYRA_CODE
+      - name: Write renderer probe outside both checkouts
         shell: bash
         run: |
           cat > probe/observe.cjs <<'ZYRA_CODE'
@@ -1111,8 +1216,9 @@ jobs:
           const { spawnSync } = require('node:child_process')
           const [base, trial, count] = process.argv.slice(2)
           assert.deepEqual([base, trial], ['base', 'trial'])
+          const preflight = count === 'preflight'
           const rounds = Number(count)
-          assert.ok(Number.isInteger(rounds) && rounds > 0 && rounds <= 32)
+          assert.ok(preflight || (Number.isInteger(rounds) && rounds > 0 && rounds <= 32))
           const rows = { base: [], trial: [] }
           const stats = { base: [], trial: [] }
           const bun = process.env.QA_BUN_EXE
@@ -1121,15 +1227,16 @@ jobs:
           const vars = ['SystemRoot','ComSpec','PATH','PATHEXT','SystemDrive','WINDIR','NUMBER_OF_PROCESSORS',
               'PROCESSOR_ARCHITECTURE','GITHUB_ACTIONS','GITHUB_REPOSITORY','GITHUB_REF','RUNNER_OS']
           const inherited = Object.fromEntries(vars.filter(k => process.env[k]).map(k => [k,process.env[k]]))
-          function run(name, pair) {
+          async function run(name, pair) {
               const root = resolve(name)
-              const electron = createRequire(join(root, 'desktop', 'package.json'))('electron')
               const home = join(parent, name + '-' + pair)
               for (const child of ['profile','appdata','local','tmp','state','pi','codex']) mkdirSync(join(home,child), {recursive:true})
               const env = { ...inherited, HOME: home, USERPROFILE: home, TEMP: join(home,'tmp'), TMP: join(home,'tmp'),
                   APPDATA: join(home,'appdata'), LOCALAPPDATA: join(home,'local'), PI_CODING_AGENT_DIR: join(home,'pi'),
                   CODEX_HOME: join(home,'codex'), ZYRA_ROOT: root, ZYRA_DATA_ROOT: home, ZYRA_STATE_DIR: join(home,'state'),
                   ZYRA_ANALYTICS_ENABLED: '0', ZYRA_OFFLINE: '1', NODE_ENV: 'production', QA_BUN_EXE: bun }
+              if (preflight) return require('./preflight.cjs')(root, env, [join(__dirname, 'backend.ts'), '7'], name)
+              const electron = createRequire(join(root, 'desktop', 'package.json'))('electron')
               const initial = (7 - pair % 8)
               const job = spawnSync(electron, [join(__dirname,'renderer.cjs'), String(initial)],
                   { env, cwd: root, windowsHide: true, stdio: 'inherit', timeout: 175000 })
@@ -1145,48 +1252,22 @@ jobs:
               stats[name].push(result.stats)
               console.log('PERF_VISITS', JSON.stringify({ name, pair, visits: result.samples.map(s => [s.idx, s.controls, s.reply]) }))
           }
-          for (let pair = 0; pair < rounds; pair++) {
-              for (const name of pair % 2 ? ['trial','base'] : ['base','trial']) run(name, pair)
-          }
-          console.log('PERF_DESKTOP_ORDER p50, p95 nearest-rank, max in milliseconds. Each visit is [fixture index, controls, reply].')
-          summarize(rows)
-          for (const name of ['base','trial']) for (const key of ['catalog','detail']) {
-              const v = stats[name].flatMap(s => s[key])
-              console.log('PERF_BRIDGE_MS', JSON.stringify({ name, key, n: v.length, ms: summary(v) }))
-          }
-          ZYRA_CODE
-      - name: Write isolated probe module
-        shell: bash
-        run: |
-          cat > probe/shared.cjs <<'ZYRA_CODE'
-          'use strict'
-
-          // Test-only values. Keep the expected labels independent of application formatters.
-          function fixture(index) {
-              const sol = index % 2 === 0
-              const [mode, permission] = [
-                  ['auto-review', 'Auto'], ['approval-required', 'Supervised'],
-                  ['edits-only', 'Edits'], ['full-access', 'Full']
-              ][index % 4]
-              const tier = index === 3 || index === 4 ? 'default' : sol ? 'ultrafast' : 'priority'
-              return {
-                  index, long: index % 4 >= 2, id: 'bench-' + index,
-                  title: 'Studio ' + index, thread: 'tab-' + index, session: 'page-' + index,
-                  model: sol ? 'openai-codex/gpt-6.2-sol' : 'openai-codex/gpt-6.3-astra',
-                  label: sol ? 'GPT-6.2-Sol' : 'GPT-6.3-Astra',
-                  effort: sol ? 'high' : 'low', effortLabel: sol ? 'High' : 'Light',
-                  mode, permission, tier, speed: tier === 'default' ? '' : sol ? 'Ultra Fast' : 'Fast',
-                  turns: 40, final: 'All checks passed in workspace ' + index + '.'
+          async function main() {
+              if (preflight) {
+                  for (const name of [base, trial]) await run(name, 0)
+                  return
+              }
+              for (let pair = 0; pair < rounds; pair++) {
+                  for (const name of pair % 2 ? [trial, base] : [base, trial]) await run(name, pair)
+              }
+              console.log('PERF_DESKTOP_ORDER p50, p95 nearest-rank, max in milliseconds. Each visit is [fixture index, controls, reply].')
+              summarize(rows)
+              for (const name of [base, trial]) for (const key of ['catalog','detail']) {
+                  const v = stats[name].flatMap(s => s[key])
+                  console.log('PERF_BRIDGE_MS', JSON.stringify({ name, key, n: v.length, ms: summary(v) }))
               }
           }
-
-          function assertHosted() {
-              const { GITHUB_ACTIONS, GITHUB_REPOSITORY, GITHUB_REF, RUNNER_OS } = process.env
-              if (GITHUB_ACTIONS !== 'true' || GITHUB_REPOSITORY !== 'elsondev2/zyra' ||
-                  GITHUB_REF !== 'refs/heads/checks/zyra-dec26-perf' || RUNNER_OS !== 'Windows' ||
-                  process.platform !== 'win32') throw Error('Only for the isolated hosted Windows worker')
-          }
-          module.exports = { fixture, assertHosted }
+          main().catch(error => { console.error(error); process.exitCode = 1 })
           ZYRA_CODE
       - name: Write isolated probe module
         shell: bash
@@ -1241,6 +1322,24 @@ jobs:
           }
           module.exports = { metrics, summary, summarize }
           ZYRA_CODE
+      - name: Verify both mock imports, ordered settings and final replies before compilation
+        shell: pwsh
+        run: |
+          $env:QA_BUN_EXE = (Get-Command bun.exe -CommandType Application).Source
+          node probe/run.cjs base trial preflight
+      - name: Compile both Electron bundles
+        shell: bash
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
+        run: |
+          for version in base trial; do
+            (
+              cd "$version"
+              npm --prefix desktop run build
+              test -f desktop/out/renderer/index.html
+              test -f desktop/out/preload/index.cjs
+            )
+          done
       - name: Sample twenty counterbalanced pairs with fresh profiles
         shell: pwsh
         run: |
