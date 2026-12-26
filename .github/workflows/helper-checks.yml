@@ -2556,15 +2556,15 @@ jobs:
           npm --prefix desktop run test:packaged-runtime
           git diff --check
           test "$(git diff --name-only HEAD)" = 'desktop/scripts/test-packaged-runtime-contract.ts'
-  fulldeps:
-    name: Check CLI and gateway minimum Node 22.19.0 (${{ matrix.os }})
+  builddeps:
+    name: Verify Intel Mac and universal packaging (${{ matrix.os }})
     if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'deps' && inputs.source_sha == '1fe6b1616a474a5b9673ce59bfe3ffa1de0c1d7d'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04]
+        os: [macos-15-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 90
     permissions:
       contents: read
     env:
@@ -2580,13 +2580,17 @@ jobs:
           fetch-depth: 2
       - uses: actions/setup-node@v4
         with:
-          node-version: '22.19.0'
+          node-version: '22.24.0'
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.9
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
+      - uses: actions/setup-dotnet@v4
+        if: runner.os == 'Windows'
+        with:
+          dotnet-version: '8.0.x'
       - name: Verify patch digest and exact source tree
         shell: bash
         run: |
@@ -2606,37 +2610,195 @@ jobs:
           sp.run(['git','diff','--cached','--check'],check=True)
           print('Reviewed tree',tree,'SHA256',hashlib.sha256(patch).hexdigest())
           PY
-      - name: Install only CLI and gateway from checked locks
+      - name: Install root and Desktop from checked locks
         shell: bash
         run: |
-          test "$(node -p process.versions.node)" = 22.19.0
-          test "$(node -p 'require("./package.json").engines.node')" = '>=22.19.0'
-          test "$(node -p 'require("./mobile/gateway/package.json").engines.node')" = '>=22.19.0'
-          npm ci --engine-strict --ignore-scripts --no-audit --no-fund
-          npm --prefix mobile/gateway ci --engine-strict --ignore-scripts --no-audit --no-fund
-          echo "Checked CLI and gateway on Node $(node -p process.versions.node)"
-      - name: Verify the CLI entry, restored settings, streaming parser and MCP sessions
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm --prefix desktop ci --no-audit --no-fund
+      - name: Prepare a disposable native session
+        if: runner.os == 'Linux'
         shell: bash
         run: |
-          test "$(node bin/zyra.mjs --version)" = "zyra 0.8.5"
-          node scripts/test-zyra-version.mjs
-          node scripts/test-zyra-cli-permissions.mjs
-          node scripts/test-agent-server-tui-config-sync.mjs
-          node scripts/test-chat-model-backfill.mjs
-          node scripts/test-zyra-plugin-mcp-config.mjs
-          node scripts/test-zyra-plugin-mcp-pool.mjs
-          node scripts/test-zyra-plugin-mcp-only.mjs
-          echo "Passed all seven minimum CLI checks"
-      - name: Verify the secure gateway and plugin wire and terminal screen
+          test -f desktop/node_modules/electron/dist/chrome-sandbox
+          test ! -L desktop/node_modules/electron/dist/chrome-sandbox
+          sudo chown root:root desktop/node_modules/electron/dist/chrome-sandbox
+          sudo chmod 4755 desktop/node_modules/electron/dist/chrome-sandbox
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y gnome-keyring libsecret-1-0 libglib2.0-bin
+          Xvfb :91 -screen 0 1600x1000x24 -ac -nolisten tcp > "$RUNNER_TEMP/xvfb.log" 2>&1 &
+          echo 'DISPLAY=:91' >> "$GITHUB_ENV"
+      - name: Install the locked tools for native icons, then verify the build policy
         shell: bash
         run: |
-          cd mobile/gateway
-          node --test --test-concurrency=1 test/wire.test.mjs test/plugin-store-wire.test.mjs test/terminal-screen.test.mjs test/device-repair.test.mjs test/device-access.test.mjs test/outbound.test.mjs
+          python -m pip install --disable-pip-version-check Pillow==11.3.0
+          npm --prefix desktop run brand:release-assets
+          npm --prefix desktop run test:branding
+          python - <<'PY'
+          import subprocess,os,re,json,hashlib,pathlib
+          changed=subprocess.check_output(['git','diff','--name-only']).decode().splitlines()
+          allowed=r'desktop/resources/(?:branding/icons/zyra-(?:dev|prod)(?:-dark|-light)?\.(?:png|ico)|icon(?:-dev)?\.(?:png|ico|icns)|icons/(?:16|32|48|64|128|256|512|1024)x(?:16|32|48|64|128|256|512|1024)\.png)'
+          assert all(re.fullmatch(allowed,f) for f in changed)
+          out=pathlib.Path(os.environ['RUNNER_TEMP'])/'native-assets.json'
+          out.write_text(json.dumps({f:hashlib.sha256(pathlib.Path(f).read_bytes()).hexdigest() for f in changed}))
+          print('Generated native icons',len(changed))
+          PY
+      - name: Validate notices and release policies
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          npm run licenses:check || { sleep 8 && npm run licenses:check; }
+          npm --prefix desktop run test:release-infra
+          (cd desktop && node scripts/test-preview-build.mjs)
+      - name: Require the real gateway bundle entry under an aliased temp path
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cd desktop
+          node --input-type=module - <<'JS'
+          import { realpathSync, mkdtempSync, symlinkSync } from 'node:fs'
+          import { join } from 'node:path'
+          import { execFileSync } from 'node:child_process'
+          import assert from 'node:assert/strict'
+          const real=mkdtempSync(join(realpathSync(process.env.RUNNER_TEMP),'gateway test '))
+          const alias=real+' alias'
+          symlinkSync(real,alias,process.platform==='win32'?'junction':'dir')
+          assert.notEqual(realpathSync(alias),alias)
+          assert.equal(realpathSync(alias),realpathSync(real))
+          const env={...process.env,TMP:alias,TMPDIR:alias,TEMP:alias}
+          const out=execFileSync(process.execPath,['scripts/test-gateway-bundle.mjs'],{env,encoding:'utf8',timeout:60000})
+          assert.ok(out.includes('Gateway Electron-Vite main preset bundle: ok'))
+          console.log('Confirmed gateway bundle with temporary alias and spaces')
+          JS
+      - name: Run the native terminal in Electron
+        if: ${{ !cancelled() }}
+        run: npm --prefix desktop run test:native-abi
+      - name: Check protected media on supported hosts
+        if: ${{ !cancelled() && runner.os != 'Linux' }}
+        timeout-minutes: 5
+        run: npm --prefix desktop run smoke:protected-media
+      - name: Prove the packaging test rejects missing and mismatched Mac binaries
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import os,shutil,tempfile,subprocess
+          script=Path('desktop/scripts/test-packaged-runtime-contract.ts').read_text(encoding='utf8')
+          code=script[script.index('type MachOFile ='):script.index('const outsideCheckout =')]
+          probe=Path('desktop/scripts/zyra-review-darwin-files.ts')
+          with probe.open('x',encoding='utf8') as f:
+              f.write("""import assert from 'node:assert/strict'
+          import {closeSync,openSync,readSync,readdirSync,readFileSync} from 'node:fs'
+          import path from 'node:path'
+          import {minimatch} from 'minimatch'
+          const desktopRoot = process.argv[2]
+          const runtimeRoot = path.join(desktopRoot, 'runtime')
+          const macUniversalRuntimePattern = JSON.parse(readFileSync('desktop/package.json', 'utf8')).build.mac.x64ArchFiles
+          """)
+              f.write(code)
+          root=Path(tempfile.mkdtemp(prefix='zyra-macho-guard-',dir=os.environ['RUNNER_TEMP']))
+          rels=['runtime/src/runtime/terminal/native/darwin/prebuilds/darwin-{}/darwin-modifiers.node','node_modules/node-pty/prebuilds/darwin-{}/spawn-helper','node_modules/node-pty/prebuilds/darwin-{}/pty.node']
+          def origin(label):
+              return Path(label[8:]) if label.startswith('runtime/') else Path('desktop')/label
+          paths=[fmt.format(arch) for fmt in rels for arch in ['arm64','x64']]
+          def check(label,omitted='',mismatch='',extra='',reason=''):
+              case=root/label
+              (case/'runtime/node_modules').mkdir(parents=True)
+              for name in paths:
+                  if name==omitted:continue
+                  donor=name
+                  if name==mismatch:
+                      donor=name.replace('darwin-arm64/', 'darwin-x64/') if 'arm64' in name else name.replace('darwin-x64/', 'darwin-arm64/')
+                  dst=case/name
+                  dst.parent.mkdir(exist_ok=True,parents=True)
+                  shutil.copyfile(origin(donor), dst)
+              if extra:
+                  dst=case/'runtime/node_modules'/extra
+                  dst.parent.mkdir(exist_ok=True,parents=True)
+                  shutil.copyfile(origin(paths[0]),dst)
+              r=subprocess.run(['bun',str(probe),str(case)],text=True,capture_output=True,timeout=25)
+              if reason:
+                  assert r.returncode!=0 and reason in r.stderr,(label,r.stderr[-1100:])
+              else:
+                  assert r.returncode==0,(label,r.stderr[-1100:])
+          check('normal')
+          for i,name in enumerate(paths):
+              for mode in ('omitted','mismatch'):
+                  check(mode+str(i),**{mode:name},reason='Missing or wrong-architecture Mach-O')
+          check('optional',extra='vendor/prebuilds/darwin-arm64/optional.node')
+          check('badpath',extra='vendor/prebuilds/optional.node',reason='thin Mach-O dependency must be explicitly architecture-qualified')
+          print('Mac binary coverage passed 2 valid layouts and rejected all 13 broken layouts')
+          PY
+      - name: Build temporary review packages without signing, publishing or uploading
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          ZYRA_EXPECT_SIGNED: '0'
+          NODE_OPTIONS: '--max-old-space-size=5120'
+        run: |
+          case "$RUNNER_OS" in
+            Windows) platform=windows ;;
+            macOS) platform=macos ;;
+            Linux) platform=linux ;;
+            *) exit 1 ;;
+          esac
+          test -z "$GH_TOKEN" && test -z "$GITHUB_TOKEN" && test -z "$CSC_LINK"
+          npm --prefix desktop run release:package -- --platform="$platform"
+          node desktop/scripts/release/validate-release-assets.mjs --platform="$platform" --version=0.8.5 --dir="desktop/dist/releases/v0.8.5/$platform/upload" --exact=true
+          npm --prefix desktop run runtime:validate
+          npm --prefix desktop run test:packaged-runtime
+      - name: Verify the universal desktop app and its terminal assets
+        if: ${{ runner.os == 'macOS' && success() }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import subprocess
+          raw=Path('desktop/dist/releases/v0.8.5/macos/raw')
+          exe,=raw.glob('*/Zyra.app/Contents/MacOS/Zyra')
+          app=exe.parents[1]
+          bundle=app/'Frameworks'/'Electron Framework.framework'/'Versions'/'A'/'Electron Framework'
+          for p in [exe,bundle]:
+              assert p.is_file()
+              assert set(subprocess.check_output(['lipo','-archs',str(p)],text=True).split())=={'arm64','x86_64'}
+          for label,arch in [('arm64','arm64'),('x64','x86_64')]:
+              p=app/'Resources'/'zyra-tui'/('zyra-macos-'+label)
+              assert p.is_file() and arch in subprocess.check_output(['lipo','-archs',str(p)],text=True).split()
+              native=app/'Resources'/'zyra-runtime'/'src/runtime/terminal/native/darwin/prebuilds'/('darwin-'+label)/'darwin-modifiers.node'
+              pty=app/'Resources'/'app.asar.unpacked'/'node_modules'/'node-pty'/'prebuilds'/('darwin-'+label)
+              for location in [native,pty/'pty.node',pty/'spawn-helper']:
+                  assert location.is_file() and [arch]==subprocess.check_output(['lipo','-archs',str(location)],text=True).split(),location
+          print('Verified the architectures of all six packaged native terminal files')
+          print('Verified Intel and Apple silicon slices of Zyra and Electron plus both packaged terminals')
+          PY
+      - name: Build and smoke the matching terminal binaries
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          output="dist/tui/v0.8.5"
+          case "$RUNNER_OS" in
+            Windows) targets='windows-x64' ;;
+            macOS) targets='macos-x64' ;;
+            Linux) targets='linux-x64' ;;
+            *) exit 1 ;;
+          esac
+          for target in $targets; do
+            ext=''
+            if [ "$target" = windows-x64 ]; then ext='.exe'; fi
+            node scripts/build-tui-release.mjs --target="$target" --version=0.8.5 --output="$output"
+            node scripts/test-standalone-tui-binary.mjs "$output/Zyra-TUI-0.8.5-$target$ext" 0.8.5
+          done
       - name: Confirm the tested version is unchanged
         if: ${{ !cancelled() }}
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$SRC"
           test "$(git write-tree)" = "$EXPECTED"
-          git diff --stat
-          git diff --exit-code --quiet
+          python - <<'PY'
+          import subprocess,os,json,hashlib,pathlib
+          expected=json.loads((pathlib.Path(os.environ['RUNNER_TEMP'])/'native-assets.json').read_text())
+          changes=subprocess.check_output(['git','diff','--name-only']).decode().splitlines()
+          assert set(changes)==set(expected),set(changes)^set(expected)
+          for f in changes:assert hashlib.sha256(pathlib.Path(f).read_bytes()).hexdigest()==expected[f],f
+          print('All tracked paths equal the reviewed source plus independently generated native icons')
+          PY
