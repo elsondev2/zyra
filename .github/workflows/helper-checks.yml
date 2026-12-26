@@ -440,6 +440,14 @@ jobs:
         run: |
           Xvfb :91 -screen 0 1600x1000x24 -ac -nolisten tcp > "$RUNNER_TEMP/xvfb.log" 2>&1 &
           echo 'DISPLAY=:91' >> "$GITHUB_ENV"
+      - name: Require the normal Electron sandbox for Linux window fixtures
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          test -f desktop/node_modules/electron/dist/chrome-sandbox
+          test ! -L desktop/node_modules/electron/dist/chrome-sandbox
+          sudo chown root:root desktop/node_modules/electron/dist/chrome-sandbox
+          sudo chmod 4755 desktop/node_modules/electron/dist/chrome-sandbox
       - name: Targeted regression tests with native paths and tools
         shell: bash
         run: |
@@ -477,6 +485,8 @@ jobs:
           run_test bun scripts/test-assistant-steering.ts
           run_test bun scripts/test-assistant-steering-history.ts
           run_test bun scripts/test-pi-assistant-lifecycle.ts
+          run_test bun scripts/test-assistant-title-prompts.ts
+          run_test bun scripts/test-assistant-user-input-restart.ts
           run_test npm run test:assistant-history
           run_test npm run test:assistant-switching
           run_test bun scripts/test-assistant-chat-routing.ts
