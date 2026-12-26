@@ -9,7 +9,7 @@ on:
         description: Exact reviewed justelson/zyra commit
       suite:
         type: choice
-        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded, shards]
+        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded, shards, isolation]
         required: true
         description: Validation group
 permissions:
@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   check:
-    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded","shards"]'), inputs.suite)
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded","shards","isolation"]'), inputs.suite)
     strategy:
       fail-fast: false
       matrix:
@@ -527,3 +527,83 @@ jobs:
           "PERF_SHARD $env:LANE $($timer.ElapsedMilliseconds) $rc"
           if ($rc -ne 0) { exit $rc }
           if ($env:LANE -ne 'control' -and !$matched) { throw 'Missing shard success marker' }
+
+  isolation:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'isolation'
+    name: Isolated peer tests (${{ matrix.pass }})
+    runs-on: windows-2025
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        pass: [1, 2, 3]
+    env:
+      SHA: ${{ inputs.source_sha }}
+      ZYRA_TEST_SOFTWARE_RENDERING: '1'
+    steps:
+      - name: Validate source identity
+        shell: bash
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - name: Check out exact public Zyra commit
+        uses: actions/checkout@v4
+        with:
+          repository: justelson/zyra
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify checked out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.0'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-dotnet@v4
+        if: runner.os == 'Windows'
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install isolated root dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
+      - name: Install isolated Desktop dependencies
+        run: npm --prefix desktop ci --no-audit --no-fund --prefer-offline
+      - name: Exercise the audio fixture on an uncached renderer
+        env:
+          DEBUG: vite:deps
+        run: npm --prefix desktop run test:audio-player
+      - name: Trace per-test deadlines for mock-only authority expiration
+        if: ${{ !cancelled() }}
+        working-directory: desktop
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import { spawnSync } from 'node:child_process'
+          import { readFileSync, writeFileSync } from 'node:fs'
+          const input = 'scripts/test-agent-control-bridge.ts'
+          const fixture = readFileSync(input, 'utf8')
+          if (!fixture.includes('const driver = new FakeControlDriver()')) throw Error('Unexpected fixture')
+          const marks = ['const pendingWindow', 'const windowRequest = await','const expiringAccess =','const expiringRequestPromise','await assert.rejects(expiringRequestPromise','await broker.dispose()']
+          let copy = fixture
+          for (const mark of marks) {
+            if (!copy.includes(mark)) throw Error('Unexpected bridge stage')
+            copy=copy.replace(mark,'console.log("PERF_MARK", '+JSON.stringify(mark)+', Date.now());\n'+mark)
+          }
+          const dest='scripts/test-agent-control-bridge-inventory.ts'
+          writeFileSync(dest, copy, {flag:'wx'})
+          let failures=0
+          for(let i=0;i<8;i++) {
+            const t=performance.now()
+            const p=spawnSync('bun',[dest],{timeout:10000,encoding:'utf8',windowsHide:true})
+            console.log('PERF_BRIDGE',i,Math.round(performance.now()-t),p.status,p.error?.code || '',p.stdout?.split('\n').filter(x=>x.startsWith('PERF_MARK')).slice(-2).join(' / '))
+            if(p.status!==0){failures++; console.error(p.stderr?.slice(-450))}
+          }
+          if(failures)throw Error(failures+' mock bridge runs failed')
+          NODE
