@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import initSqlJs from 'sql.js/dist/sql-asm.js'
@@ -755,9 +755,47 @@ assert.throws(() => controllerDb.run(`
         foreground_route_id, conversation_id, provider_thread_id, realtime_session_id, session_generation
     ) VALUES ('missing-route', 'chat_durable', 'missing-provider', 'invalid-scope', 1)
 `), /FOREIGN KEY constraint failed/i, 'saving a route preserves scope binding constraints')
+
+// Inject short writes on this owner only. A stalled write must roll back
+// the mutation and preserve the previous file, even after a partial write.
+const beforeFork = readFileSync(controllerPath)
+const forkInput = { conversationId: 'chat_durable_fork', contextVersion: 3 }
+const writeChunk = durableStore['writeChunk']
+try {
+    for (const partials of [0, 1]) {
+        let calls = 0
+        durableStore['writeChunk'] = (descriptor, bytes) => {
+            if (calls++ === partials) return 0
+            assert.ok(calls <= partials, 'a stalled write must not spin')
+            return writeChunk(descriptor, bytes.subarray(0, bytes.length / 2))
+        }
+        assert.throws(() => durableRoutes.initializeChat(forkInput), /finish writing the foreground controller database/)
+        assert.equal(calls, partials + 1)
+        assert.equal(durableStore.activeRoute(forkInput.conversationId), null)
+        assert.equal(durableStore.activeRoute('chat_durable')?.context_version, 2)
+        assert.deepEqual(readFileSync(controllerPath), beforeFork)
+        assert.deepEqual(readdirSync(controllerDirectory), ['controller.sqlite'])
+    }
+
+    let calls = 0
+    let image: Uint8Array | undefined
+    durableStore['writeChunk'] = (descriptor, bytes) => {
+        if (++calls === 1) {
+            image = bytes.slice()
+            return writeChunk(descriptor, bytes.subarray(0, bytes.length / 2))
+        }
+        return writeChunk(descriptor, bytes)
+    }
+    durableRoutes.initializeChat(forkInput)
+    assert.equal(calls, 2)
+    assert.deepEqual(new Uint8Array(readFileSync(controllerPath)), image, 'publish the entire image before close can flush again')
+} finally {
+    durableStore['writeChunk'] = writeChunk
+}
 durableStore.close()
 const reopenedDurableStore = await ForegroundControllerPersistence.open(controllerPath)
 assert.equal(reopenedDurableStore.activeRoute('chat_durable')?.context_version, 2)
+assert.equal(reopenedDurableStore.activeRoute(forkInput.conversationId)?.context_version, 3)
 const unknownChats = Array.from({ length: 1024 }, (_, i) => 'missing-' + i)
 assert.deepEqual(reopenedDurableStore.restoredChatIds([...unknownChats, 'chat_durable']), new Set(['chat_durable']),
     'startup checks every batch and ignores chats without a stored route')

@@ -30,6 +30,8 @@ import { exportAssistantDatabase } from '../assistant-sqljs-export'
  * a separate controller.sqlite rather than the rebuildable assistant UI DB.
  */
 export class ForegroundControllerPersistence implements ForegroundControllerStore {
+    private writeChunk: (descriptor: number, bytes: Uint8Array) => number = writeSync
+
     private constructor(
         private readonly SQL: SqlJsStatic,
         readonly filePath: string,
@@ -121,7 +123,17 @@ export class ForegroundControllerPersistence implements ForegroundControllerStor
         let descriptor: number | null = null
         try {
             descriptor = openSync(temporaryPath, 'w', 0o600)
-            writeSync(descriptor, bytes)
+            // A successful write can still be short. Sync and publish only
+            // after the entire image has reached the temporary file.
+            let offset = 0
+            while (offset < bytes.byteLength) {
+                const remaining = bytes.subarray(offset)
+                const written = this.writeChunk(descriptor, remaining)
+                if (!Number.isInteger(written) || written <= 0 || written > remaining.byteLength) {
+                    throw new Error('Could not finish writing the foreground controller database.')
+                }
+                offset += written
+            }
             fsyncSync(descriptor)
             closeSync(descriptor)
             descriptor = null
