@@ -2519,6 +2519,10 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.9
+      - uses: actions/setup-dotnet@v4
+        if: runner.os == 'Windows'
+        with:
+          dotnet-version: '8.0.x'
       - name: Install dependencies on hosted worker
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
@@ -2526,9 +2530,9 @@ jobs:
       - name: Exercise the existing file matcher on declarations and executable files
         working-directory: desktop
         run: node scripts/test-preview-build.mjs
-      - name: Stage and validate unmodified runtime
+      - name: Stage runtime and pinned Node resources
         run: |
-          npm --prefix desktop run runtime:stage
+          npm --prefix desktop run release:prepare
           npm --prefix desktop run runtime:validate
       - name: Correct only test expectations and verify all other tracked sources
         shell: bash
