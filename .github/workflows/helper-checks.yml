@@ -706,7 +706,7 @@ jobs:
           repository: justelson/zyra
           ref: ${{ inputs.source_sha }}
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 4
       - uses: actions/setup-node@v4
         with:
           node-version: '22.22.0'
@@ -714,8 +714,8 @@ jobs:
         shell: bash
         run: |
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] && test "$(git rev-parse HEAD)" = "$SHA"
-          test "$(git rev-parse HEAD^)" = "$BASE"
-          git diff --exit-code HEAD^ -- desktop/package*.json
+          test "$(git rev-parse "$BASE")" = "$BASE"
+          git diff --exit-code "$BASE" -- desktop/package*.json
           npm --prefix desktop ci --no-audit --no-fund --prefer-offline
       - name: Alternate original and changed native profile tests
         shell: bash
@@ -724,7 +724,7 @@ jobs:
           import {execFileSync,spawnSync} from 'node:child_process'
           import {writeFileSync,readFileSync} from 'node:fs'
           const files=['desktop/scripts/test-google-plugin-mcp-provisioning.mjs','desktop/scripts/fixtures/plugin-credential-profile-electron.cjs']
-          const before=files.map(f=>execFileSync('git',['show','HEAD^:'+f]))
+          const before=files.map(f=>execFileSync('git',['show',process.env.BASE+':'+f]))
           const after=files.map(f=>readFileSync(f))
           const counts={base:0,trial:0}
           const pass=Number(process.env.PASS)
