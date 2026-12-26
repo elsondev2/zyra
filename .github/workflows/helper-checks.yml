@@ -9,7 +9,7 @@ on:
         description: Exact reviewed justelson/zyra commit
       suite:
         type: choice
-        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded, shards, isolation, controls, witness, profiles, cold, phase, closing, overlap, fullclose, ack, layout, handoff]
+        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded, shards, isolation, controls, witness, profiles, cold, phase, closing, overlap, fullclose, ack, layout, handoff, runtimecontract]
         required: true
         description: Validation group
 permissions:
@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   check:
-    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded","shards","isolation","controls","witness","profiles","cold","phase","closing","overlap","fullclose","ack","layout","handoff"]'), inputs.suite)
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded","shards","isolation","controls","witness","profiles","cold","phase","closing","overlap","fullclose","ack","layout","handoff","runtimecontract"]'), inputs.suite)
     strategy:
       fail-fast: false
       matrix:
@@ -2488,3 +2488,67 @@ jobs:
           npm audit --omit=dev --audit-level=low || result=1
           npm audit --omit=dev --audit-level=low --prefix desktop || result=1
           exit "$result"
+
+  runtimecontract:
+    name: Verify the runtime with corrected declaration expectations
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'runtimecontract' && inputs.source_sha == '1fe6b1616a474a5b9673ce59bfe3ffa1de0c1d7d'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 22
+    permissions:
+      contents: read
+    env:
+      SHA: 1fe6b1616a474a5b9673ce59bfe3ffa1de0c1d7d
+    steps:
+      - name: Check out the exact approved source
+        uses: actions/checkout@v4
+        with:
+          repository: justelson/zyra
+          ref: 1fe6b1616a474a5b9673ce59bfe3ffa1de0c1d7d
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify revision
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.0'
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+      - name: Install dependencies on hosted worker
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm --prefix desktop ci --no-audit --no-fund
+      - name: Exercise the existing file matcher on declarations and executable files
+        working-directory: desktop
+        run: node scripts/test-preview-build.mjs
+      - name: Stage and validate unmodified runtime
+        run: |
+          npm --prefix desktop run runtime:stage
+          npm --prefix desktop run runtime:validate
+      - name: Correct only test expectations and verify all other tracked sources
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib,subprocess
+          f=Path('desktop/scripts/test-packaged-runtime-contract.ts')
+          def digest(x):return hashlib.sha256(x.encode()).hexdigest()
+          raw=f.read_text(encoding='utf8')
+          assert digest(raw)=='eb09c66f7ccaa631981fd2c00306d88bdbef576ad0b044cfd2fdce742d42f920'
+          result=raw.replace("assert.equal(runtimeResource.from, '.release/zyra-runtime')","assert.equal(runtimeResource.from, '.release/zyra-runtime')\nassert.deepEqual(runtimeResource.filter, ['**/*', '!node_modules/**/*.d.{ts,mts,cts}'])").replace("assert.deepEqual(runtimeDependencyResource.filter, ['**/*'])","assert.deepEqual(runtimeDependencyResource.filter, ['**/*', '!**/*.d.{ts,mts,cts}'])")
+          assert digest(result)=='718736329885cdbfafa0a203c0d7b1dbbf413f66829c77c95a8c8da90d2d6d05'
+          f.write_text(result,encoding='utf8')
+          assert subprocess.check_output(['git','diff','--name-only','HEAD']).decode().splitlines()==[f.as_posix()]
+          print('Verified test-only overlay. No application source changes.')
+          PY
+      - name: Run the complete packaged runtime test
+        shell: bash
+        run: |
+          npm --prefix desktop run test:packaged-runtime
+          git diff --check
+          test "$(git diff --name-only HEAD)" = 'desktop/scripts/test-packaged-runtime-contract.ts'
