@@ -9,7 +9,7 @@ on:
         description: Exact reviewed justelson/zyra commit
       suite:
         type: choice
-        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded, shards, isolation, controls, witness, profiles, cold, phase, closing, overlap, fullclose, ack, layout, handoff, runtimecontract]
+        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded, shards, isolation, controls, witness, profiles, cold, phase, closing, overlap, fullclose, ack, layout, handoff, runtimecontract, deps]
         required: true
         description: Validation group
 permissions:
@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   check:
-    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded","shards","isolation","controls","witness","profiles","cold","phase","closing","overlap","fullclose","ack","layout","handoff","runtimecontract"]'), inputs.suite)
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded","shards","isolation","controls","witness","profiles","cold","phase","closing","overlap","fullclose","ack","layout","handoff","runtimecontract","deps"]'), inputs.suite)
     strategy:
       fail-fast: false
       matrix:
@@ -2556,3 +2556,111 @@ jobs:
           npm --prefix desktop run test:packaged-runtime
           git diff --check
           test "$(git diff --name-only HEAD)" = 'desktop/scripts/test-packaged-runtime-contract.ts'
+  resolve:
+    name: Resolve separate 0.8.5 dependency review
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'deps' && inputs.source_sha == '1fe6b1616a474a5b9673ce59bfe3ffa1de0c1d7d'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    env:
+      REF: 1fe6b1616a474a5b9673ce59bfe3ffa1de0c1d7d
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 1fe6b1616a474a5b9673ce59bfe3ffa1de0c1d7d
+          repository: justelson/zyra
+          persist-credentials: false
+      - name: Verify the frozen source
+        run: test "$(git rev-parse HEAD)" = "$REF"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.0'
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+      - name: Reproduce both production audits on unchanged locks
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/evidence"
+          for folder in . desktop; do
+            file=root
+            if [ "$folder" = desktop ]; then file=desktop; fi
+            (cd "$folder" && npm audit --omit=dev --audit-level=low --json --package-lock-only > "$RUNNER_TEMP/evidence/$file-before.json") || test "$?" = 1
+            jq -e '.metadata.vulnerabilities | select(.total>0)' "$RUNNER_TEMP/evidence/$file-before.json"
+          done
+      - name: Check both manifests and update reviewed pins
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json,pathlib
+          for folder,indent,pins in [
+            ('.',2,{'@modelcontextprotocol/client':'2.6.0','cross-spawn':'7.1.2','minimatch':'11.0.27','semver':'7.8.6','stream-json':'3.9.1','undici':'8.14.1','ws':'8.23.4'}),
+            ('desktop',4,{'simple-git':'4.3.0','hast-util-from-html':'2.1.0','react-router-dom':'7.18.8','systeminformation':'5.33.41','katex':'0.19.2'})]:
+              path=pathlib.Path(folder)/'package.json'
+              content=path.read_text()
+              obj=json.loads(content)
+              assert obj['version']=='0.8.5' and pins.keys()<=obj['dependencies'].keys()
+              obj['dependencies'].update(pins)
+              if folder=='desktop':
+                  obj['overrides'].update({'js-yaml':'4.3.3','dompurify':'3.5.2','katex':'$katex','electron-updater':{'semver':'7.8.6'}})
+                  assert obj['devDependencies']['electron'].endswith('/v43.2.0%2Bwvcus.tar.gz')
+                  obj['devDependencies']['electron']=obj['devDependencies']['electron'].replace('v43.2.0%2B','v43.8.13%2B')
+              path.write_text(json.dumps(obj,ensure_ascii=False,indent=indent)+('\n' if content.endswith('\n') else ''))
+          PY
+      - name: Resolve the targeted lockfile entries without lifecycle scripts
+        shell: bash
+        run: |
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+          npm update node-forge zod --package-lock-only --ignore-scripts --no-audit --no-fund
+          (
+            cd desktop
+            npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+            npm update hast-util-raw parse5 @modelcontextprotocol/client @modelcontextprotocol/core cross-spawn es-toolkit undici zod semver --package-lock-only --ignore-scripts --no-audit --no-fund
+          )
+          bun install --lockfile-only --ignore-scripts
+          git diff --stat
+          node - <<'NODE'
+          const a=require('./desktop/package-lock.json').packages['node_modules/electron']
+          const assert=require('node:assert/strict')
+          assert.equal(a.version,'43.8.13+wvcus')
+          assert.equal(a.integrity,'sha512-8LLrZjFVlKRKFOp0WQm1/QjIRkJLoq17jiuXZyRjqPnETTusfM5YLYRbdjeqAvNwLrSXN0IE024niFGgz3gqbw==')
+          for(const path of ['.','./desktop']){
+            const p=require(path+'/package-lock.json').packages
+            for(const [k,v] of Object.entries(p)) if(!v.dev&&/(cross-spawn|argv-parser|simple-git|zod|node-forge|katex|semver|dompurify|js-yaml|parse5|react-router|undici|es-toolkit|@modelcontextprotocol\/client|electron|minimatch)$/.test(k))console.log('PRODUCTION',k,v.version)
+          }
+          NODE
+      - name: Check updated production dependency records
+        shell: bash
+        run: |
+          result=0
+          for folder in . desktop; do
+            file=root
+            if [ "$folder" = desktop ]; then file=desktop; fi
+            (cd "$folder" && npm audit --omit=dev --audit-level=low --json --package-lock-only > "$RUNNER_TEMP/evidence/$file-after.json") || result=1
+            jq -e '.metadata.vulnerabilities, (.vulnerabilities|keys)' "$RUNNER_TEMP/evidence/$file-after.json"
+          done
+          exit "$result"
+      - name: Install clean production and development copies and regenerate notices
+        if: ${{ !cancelled() && hashFiles('desktop/package-lock.json') != '' }}
+        shell: bash
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm --prefix desktop ci --ignore-scripts --no-audit --no-fund
+          npm run licenses:generate
+          npm run licenses:check
+      - name: Limit review output to the six dependency records
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          git diff --stat
+          git diff --binary --full-index -- package.json package-lock.json bun.lock desktop/package.json desktop/package-lock.json THIRD_PARTY_LICENSES.txt > "$RUNNER_TEMP/evidence/dependency.patch"
+          test -s "$RUNNER_TEMP/evidence/dependency.patch"
+          ls -l "$RUNNER_TEMP/evidence"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: dependency-review
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: error
+          retention-days: 2
