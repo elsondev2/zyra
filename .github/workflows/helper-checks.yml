@@ -9,7 +9,7 @@ on:
         description: Exact reviewed justelson/zyra commit
       suite:
         type: choice
-        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded, shards, isolation]
+        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded, shards, isolation, controls]
         required: true
         description: Validation group
 permissions:
@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   check:
-    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded","shards","isolation"]'), inputs.suite)
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded","shards","isolation","controls"]'), inputs.suite)
     strategy:
       fail-fast: false
       matrix:
@@ -607,3 +607,643 @@ jobs:
           }
           if(failures)throw Error(failures+' mock bridge runs failed')
           NODE
+
+  controls:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'controls'
+    name: Compare composer and reply readiness on Windows
+    runs-on: windows-2025
+    timeout-minutes: 40
+    env:
+      SHA: ${{ inputs.source_sha }}
+      BASE_SHA: '00aee63c4f87ea1911b4b57a2fe907f0b2fb6c69'
+    steps:
+      - name: Require two immutable commits
+        shell: bash
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ && "$SHA" != "$BASE_SHA" ]]'
+      - uses: actions/checkout@v4
+        with:
+          repository: justelson/zyra
+          ref: ${{ env.BASE_SHA }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: justelson/zyra
+          ref: ${{ inputs.source_sha }}
+          path: trial
+          persist-credentials: false
+      - name: Verify both commits and lockfiles
+        shell: bash
+        run: |
+          test "$(git -C base rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git -C trial rev-parse HEAD)" = "$SHA"
+          cmp base/package-lock.json trial/package-lock.json
+          cmp base/desktop/package-lock.json trial/desktop/package-lock.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.0'
+          cache: npm
+          cache-dependency-path: |
+            base/package-lock.json
+            base/desktop/package-lock.json
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+      - name: Compile both Electron bundles
+        shell: bash
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
+        run: |
+          for version in base trial; do
+            (
+              cd "$version"
+              npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
+              npm --prefix desktop ci --no-audit --no-fund --prefer-offline
+              npm --prefix desktop run build
+              test -f desktop/out/renderer/index.html
+              test -f desktop/out/preload/index.cjs
+            )
+          done
+      - name: Write synthetic fixture and probe outside both checkouts
+        shell: bash
+        run: |
+          mkdir probe
+          cat > probe/backend.ts <<'ZYRA_CODE'
+          import assert from 'node:assert/strict'
+          import fs from 'node:fs'
+          import { join } from 'node:path'
+          import { pathToFileURL } from 'node:url'
+          import { mock } from 'bun:test'
+          import shared from './shared.cjs'
+
+          shared.assertHosted()
+          const root = process.cwd()
+          const sandbox = process.env.HOME!
+          const initial = Number(process.argv[2])
+          assert.ok(Number.isInteger(initial) && initial >= 0 && initial < 8)
+          const load = (file: string) => import(pathToFileURL(join(root, file)).href)
+          const main = (name: string) => load('desktop/src/main/assistant/' + name + '.ts')
+          const noop = () => {}
+          globalThis.fetch = async () => { throw Error('Network unavailable in probe') }
+          mock.module('electron', () => ({
+              app: { getPath: () => sandbox, isReady: () => true, on: noop, once: noop },
+              BrowserWindow: class { static getAllWindows() { return [] } static fromWebContents() { return null } },
+              screen: { getAllDisplays: () => [], getPrimaryDisplay: () => ({ bounds: { x: 0, y: 0, width: 1240, height: 820 } }) },
+              nativeImage: { createFromBuffer: () => ({ isEmpty: () => true }) }, webContents: { fromId: () => null },
+              safeStorage: { isEncryptionAvailable: () => false }, shell: { openExternal: noop, openPath: async () => '' },
+              globalShortcut: { register: () => true, unregisterAll: noop }
+          }))
+
+          const { AssistantService } = await main('service')
+          const { CanonicalHistoryRefreshTracker } = await main('canonical-history-refresh-policy')
+          const { CanonicalMessagePhaseRecovery } = await main('canonical-message-phase-recovery')
+          const { ZyraAgentServer } = await load('src/agent-server/server.mjs')
+          const { CanonicalChatCatalog } = await load('src/agent-server/catalog.mjs')
+          const { createAssistantLongHistoryFixture } = await load('desktop/scripts/fixtures/assistant-long-history-fixture.ts')
+          const { initializeAssistantPersistenceSchema, readAssistantMetaValue } = await main('persistence-utils')
+          const { replaceAssistantSnapshot, upsertAssistantMeta, persistAssistantEvent } = await main('persistence-write')
+          const { readAssistantHistoryPage, readAssistantThreadDetail } = await main('persistence-history')
+          const { parseAssistantCanonicalHistoryWindow } = await main('canonical-history-window')
+          const { default: initSqlJs } = await load('desktop/node_modules/sql.js/dist/sql-asm.js')
+          const SQL = await initSqlJs()
+          const db = new SQL.Database()
+          initializeAssistantPersistenceSchema(db)
+
+          // Canonical files contain settings, followed by either an ordinary or a large tool result.
+          // A separate catalog instance reopens the persisted index, as after a server restart.
+          const cases = Array.from({ length: 8 }, (_, i) => shared.fixture(i))
+          const cwd = join(sandbox, 'project')
+          const dir = join(cwd, '.zyra', 'sessions')
+          fs.mkdirSync(dir, { recursive: true })
+          const now = Date.now() - 60_000
+          for (const f of cases) {
+              const rows: any[] = []
+              const add = (row: any) => rows.push(JSON.stringify({ id: 'item-' + rows.length,
+                  timestamp: new Date(now - 500 + rows.length).toISOString(), ...row }))
+              add({ type: 'session', id: f.id, cwd, version: 3 })
+              add({ type: 'custom', customType: 'zyra.chat-config.v1', data: {
+                  model: f.model, thinking: f.effort, runtimeMode: f.mode, codexServiceTier: f.tier
+              } })
+              const msg = (role: string, content: any[], meta: object = {}) =>
+                  add({ type: 'message', message: { role, content, timestamp: now - 500 + rows.length, ...meta } })
+              const model = { provider: 'openai-codex', model: f.model.split('/')[1] }
+              for (let turn = 1; turn <= f.turns; turn++) {
+                  msg('user', [{ type: 'text', text: 'Inspect fixture turn ' + turn + '.' }])
+                  const id = 'check-' + turn
+                  msg('assistant', [{ type: 'toolCall', id, name: 'read', arguments: { path: 'fixture.txt' } }],
+                      { ...model, stopReason: 'toolUse' })
+                  msg('toolResult', [{ type: 'text', text: f.long && turn === 2 ? 'x'.repeat(2 * 1024 * 1024) : 'ok' }],
+                      { toolName: 'read', toolCallId: id, isError: false })
+                  msg('assistant', [{ type: 'text', text: turn === f.turns ? f.final : 'Check ' + turn + ' passed.' }],
+                      { ...model, stopReason: 'stop' })
+              }
+              fs.writeFileSync(join(dir, f.id + '.jsonl'), rows.join('\n') + '\n', { flag: 'wx' })
+          }
+          const options = { root, stateDirectory: join(sandbox, 'state'), channel: 'perf' }
+          const catalog = new CanonicalChatCatalog(options)
+          catalog.registerProject(cwd)
+          await catalog.index.listProjects([cwd])
+          await catalog.index.closeModelBackfill()
+          const server = new ZyraAgentServer({ ...options, createWorker() { throw Error('Unexpected worker') } })
+          const base = createAssistantLongHistoryFixture(cases[0].turns, 64)
+          const prototype = base.sessions[0]
+          const original = prototype.threads[0]
+          const windows = new Map()
+          const full = cases.map(f => {
+              const stored = server.catalog.index.get(f.id)
+              assert.equal(stored.canonicalChatId, f.id)
+              const modifiedAt = new Date(stored.modifiedAt).toISOString()
+              const entryCount = stored.entryCount
+              assert.ok(Number.isSafeInteger(entryCount) && entryCount > 0)
+              windows.set(f.thread, { before: null, hasOlder: false, entryCount, modifiedAt })
+              const tag = (item: any) => ({ ...item, id: f.thread + '-' + item.id, turnId: f.thread + '-' + item.turnId })
+              const thread = {
+                  ...original, id: f.thread, providerThreadId: f.id, cwd,
+                  model: 'fixture/stale', runtimeMode: 'approval-required', thinking: 'low', state: 'idle',
+                  canonicalHistoryModifiedAt: modifiedAt, canonicalHistoryEntryCount: entryCount,
+                  lastSeenCompletedTurnId: f.thread + '-' + original.lastSeenCompletedTurnId,
+                  createdAt: new Date(now - 3_600_000).toISOString(), updatedAt: new Date(now - 10_000 + f.index * 1000).toISOString(),
+                  messages: original.messages.map((m: any) => {
+                      const n = Number(m.id.split('-').at(-1))
+                      return m.role === 'assistant'
+                          ? { ...tag(m), phase: 'final_answer', text: n === f.turns ? f.final : 'Check ' + n + ' passed.' }
+                          : { ...tag(m), text: 'Inspect fixture turn ' + n + '.' }
+                  }),
+                  activities: original.activities.map(tag), proposedPlans: []
+              }
+              return { ...prototype, id: f.session, title: f.title, activeThreadId: thread.id, settled: false,
+                  projectPath: cwd, workingRoot: cwd, createdAt: thread.createdAt, updatedAt: thread.updatedAt,
+                  threadIds: [thread.id], threads: [thread] }
+          })
+          const knownModels = cases.slice(0, 2).map((f, i) => ({ id: f.model, label: f.label, provider: 'openai-codex',
+              serviceTiers: i ? ['fast'] : ['fast', 'ultrafast'], supportedEfforts: ['low', 'high'], inputModes: ['text'] }))
+          const seed = { ...base, knownModels, snapshotSequence: 8, selectedSessionId: cases[initial].session, sessions: full }
+          replaceAssistantSnapshot(db, seed)
+          for (const [id, w] of windows) upsertAssistantMeta(db, 'canonicalHistoryWindow:' + id, JSON.stringify(w))
+          const sessions = full.map(s => ({ ...s, threads: [{ ...s.threads[0], messages: [], activities: [] }] })).reverse()
+          const state = { snapshot: { ...seed, sessions }, events: [] }
+          const service = Object.create(AssistantService.prototype)
+          const stats = { catalog: [] as number[], detail: [] as number[], reads: 0, selected: 0 }
+          const timed = (list: number[], fn: () => any) => {
+              const start = performance.now()
+              const result = fn()
+              list.push(performance.now() - start)
+              return result
+          }
+          const send = (o: any) => process.stdout.write(JSON.stringify(o) + '\n')
+          const runtime = {
+              disconnect: noop, hasSession: () => false,
+              async getCanonicalChat(session: string, project: string, composerConfiguration: boolean) {
+                  const start = performance.now()
+                  const { chat } = await server.handleRequest({ surface: 'desktop' }, 'catalog.get',
+                      { session, project, allProjects: true, composerConfiguration })
+                  stats.catalog.push(performance.now() - start)
+                  return chat
+              }
+          }
+          const persistence = {
+              appendEvent: (event: any, snapshot: any) => persistAssistantEvent(db, event, snapshot),
+              readHistoryPage: (input: any) => timed(stats.detail, () => readAssistantHistoryPage(db, input)),
+              readThreadDetail: (id: string) => timed(stats.detail, () => readAssistantThreadDetail(db, id)),
+              readCanonicalHistoryWindow: (id: string) => {
+                  stats.reads++
+                  return parseAssistantCanonicalHistoryWindow(JSON.parse(readAssistantMetaValue(db, 'canonicalHistoryWindow:' + id)))
+              }
+          }
+          // Never start a provider, attach to a live runtime, or submit a prompt. Settings must
+          // arrive through catalog.get and the ordered settings event, without worker fallback.
+          Object.assign(service, {
+              state, runtime, persistence, ensureReady: async () => {}, getSessionRuntimeCwd: () => cwd,
+              navigationSelectionGeneration: 0, pendingSelectionSyncs: new Map(),
+              canonicalHistoryRefresh: new CanonicalHistoryRefreshTracker(), canonicalMessagePhaseRecovery: new CanonicalMessagePhaseRecovery(),
+              canonicalHistoryState: new Map(), canonicalHistoryLoadPromises: new Map(),
+              pendingBroadcastEvents: [], subscribers: new Set(),
+              externalEventSubscribers: new Set([(payload: any) => {
+                  for (const event of (payload.events || [payload.event])) send({ event })
+              }]),
+              connectSessionRuntime: async () => { await new Promise(() => {}) },
+              actionDeps: { runtime, getSnapshot: () => state.snapshot, appendEvent: (...args: any[]) => service.appendEvent(...args),
+                  ensureReady: async () => {} }
+          })
+
+          async function respond({ id, name, args }: { id: number, name: string, args: any[] }) {
+              if (name === 'stop') {
+                  db.close()
+                  clearTimeout(server.settlementTimer)
+                  server.memoryQueue.dispose()
+                  server.externalTools.dispose()
+                  await server.catalog.index.closeModelBackfill()
+                  process.exit(0)
+              }
+              try {
+                  if (name === 'selectSession') stats.selected++
+                  if (!['init', 'stats', 'getHistoryPage', 'getThreadDetailBootstrap', 'selectedConfigurationSequence', 'selectSession'].includes(name)) {
+                      throw Error('Unknown method')
+                  }
+                  const result = name === 'init' ? state.snapshot : name === 'stats' ? stats : await service[name](...args)
+                  send({ id, result })
+              } catch (error) {
+                  send({ id, error: String(error).slice(0, 200) })
+              }
+          }
+          send({ ready: true })
+          let text = ''
+          const decoder = new TextDecoder()
+          for await (const chunk of Bun.stdin.stream()) {
+              text += decoder.decode(chunk, { stream: true })
+              while (text.includes('\n')) {
+                  const n = text.indexOf('\n')
+                  const raw = text.slice(0, n)
+                  text = text.slice(n + 1)
+                  void respond(JSON.parse(raw))
+              }
+          }
+          ZYRA_CODE
+      - name: Write isolated probe module
+        shell: bash
+        run: |
+          cat > probe/observe.cjs <<'ZYRA_CODE'
+          'use strict'
+
+          // Runs inside the compiled renderer. No test-only UI or synthetic completion signal.
+          // Clocks start at renderer navigation or immediately before the actual sidebar click.
+          module.exports = function observe(want, group) {
+              const isRestore = group === 'restore'
+              const title = '[data-zyra-part="sidebar.chatRow.title"][aria-label="' + want.title + '"]'
+              const routeRow = () => document.querySelector(title)?.closest('[data-zyra-part="sidebar.chatRow"]')
+              const row = routeRow()
+              if (!isRestore) {
+                  if (!row) throw Error('Missing target row ' + want.index)
+                  row.scrollIntoView({ behavior: 'instant', block: 'nearest' })
+              }
+              const seen = element => {
+                  if (!element?.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false
+                  const box = element.getBoundingClientRect()
+                  return box.width > 0 && box.height > 0 && box.right > 0 && box.bottom > 0 && box.left < innerWidth && box.top < innerHeight
+              }
+              const finalSelector = '[data-assistant-timeline-row-id="' + want.thread + '-fixture-assistant-' + want.turns + '"]'
+              const result = { group, idx: want.index, large: want.long, frames: 0, incorrect: 0, hidden: 0, lost: 0 }
+              const origin = isRestore ? 0 : performance.now()
+              if (!isRestore) row.click()
+              return new Promise((resolve, reject) => {
+                  let stable = 0
+                  const read = () => {
+                      try {
+                          const active = routeRow()
+                          const selected = active?.dataset.zyraState?.split(' ').includes('selected') || active?.getAttribute('aria-current') === 'page'
+                          const pill = document.querySelector('.assistant-composer-footer-model-summary')
+                          const b = document.querySelector('.assistant-composer-footer-access-control')
+                          const word = b?.querySelector('.assistant-composer-footer-access-label')
+                          const model = pill?.querySelector('.assistant-composer-footer-model-label')
+                          const speed = pill?.querySelector('[data-model-speed]')
+                          const effort = pill?.querySelector('.font-semibold')
+                          const final = document.querySelector(finalSelector)
+                          const container = final?.closest('.assistant-chat-scrollbar')
+                          const bounds = final?.getBoundingClientRect()
+                          const region = container?.getBoundingClientRect()
+                          const finalVisible = seen(container) && seen(final) && final.innerText.includes(want.final)
+                              && bounds.top >= region.top - 1 && bounds.bottom <= Math.min(region.bottom + 1, b?.getBoundingClientRect().top ?? innerHeight)
+                          const visible = seen(pill) && seen(b)
+                          const ok = {
+                              model: seen(model) && model.innerText.trim() === want.label,
+                              effort: seen(effort) && effort.innerText.trim() === want.effortLabel,
+                              speed: seen(model) && (want.speed ? seen(speed) && speed.dataset.modelSpeed === want.speed : !speed),
+                              permission: seen(word) && word.innerText.trim() === want.permission
+                          }
+                          const ready = selected && visible && Object.values(ok).every(Boolean)
+                              && !document.querySelector('[aria-label="Loading chat settings"]')
+                          const t = Math.round((performance.now() - origin) * 10) / 10
+                          result.frames++
+                          result.firstSample ??= t
+                          if (selected) {
+                              result.route ??= t
+                              for (const [name, valid] of Object.entries(ok)) if (valid) result[name] ??= t
+                              if (!visible) result.hidden++
+                              if (visible && !Object.values(ok).every(Boolean)) result.incorrect++
+                              if (ready) result.firstControls ??= t
+                              if (finalVisible) result.firstReply ??= t
+                          }
+                          if (ready) result.controls ??= t
+                          else {
+                              if (result.controls != null) result.lost++
+                              delete result.controls
+                          }
+                          if (selected && finalVisible) result.reply ??= t
+                          else delete result.reply
+                          if (ready && finalVisible) {
+                              result.together ??= t
+                              if (++stable >= 6) return resolve(result)
+                          } else {
+                              stable = 0
+                              delete result.together
+                          }
+                          if (t > 14000) {
+                              // Only fixture labels and row identifiers for failure diagnosis.
+                              const diag = { ...result, selected, ok, visible, modelNow: model?.innerText,
+                                  speedNow: speed?.dataset.modelSpeed, permissionNow: word?.innerText, effortNow: effort?.innerText,
+                                  finalFound: !!final, finalVisible, view: [bounds?.top, bounds?.bottom, region?.top, region?.bottom],
+                                  lastIds: [...document.querySelectorAll('[data-assistant-timeline-row-id]')].slice(-4).map(e => e.dataset.assistantTimelineRowId) }
+                              return resolve({ failed: true, diag })
+                          }
+                          requestAnimationFrame(read)
+                      } catch (error) { reject(error) }
+                  }
+                  requestAnimationFrame(read)
+              })
+          }
+          ZYRA_CODE
+      - name: Write isolated probe module
+        shell: bash
+        run: |
+          cat > probe/renderer.cjs <<'ZYRA_CODE'
+          'use strict'
+          const { assertHosted, fixture } = require('./shared.cjs')
+          assertHosted()
+          const { app, BrowserWindow, ipcMain } = require('electron')
+          const { spawn } = require('node:child_process')
+          const { readFileSync, writeFileSync } = require('node:fs')
+          const { join } = require('node:path')
+          const { createInterface } = require('node:readline')
+          const assert = require('node:assert/strict')
+          const observe = require('./observe.cjs')
+          const initial = Number(process.argv[2])
+          const home = process.env.HOME
+          const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
+          app.commandLine.appendSwitch('disable-component-update')
+          app.commandLine.appendSwitch('disable-background-networking')
+          app.disableHardwareAcceleration()
+          app.setPath('userData', join(home, 'profile'))
+
+          let closing = false
+          function fail(error) {
+              if (closing) return
+              closing = true
+              console.error('PERF_RENDERER_ERROR', String(error).slice(0, 800))
+              app.exit(1)
+          }
+          setTimeout(() => fail(Error('Isolated run timed out')), 150000).unref()
+          app.whenReady().then(async () => {
+              const bundle = join(process.cwd(), 'desktop', 'out')
+              const preload = join(bundle, 'preload', 'index.cjs')
+              const win = new BrowserWindow({ show: false, width: 1240, height: 820, useContentSize: true, focusable: false,
+                  webPreferences: { preload, offscreen: true, backgroundThrottling: false, sandbox: true, contextIsolation: true, nodeIntegration: false } })
+              const contents = win.webContents
+              contents.setBackgroundThrottling(false)
+              contents.setZoomFactor(1)
+              contents.on('render-process-gone', (_, d) => fail(Error('Renderer crashed: ' + d.reason)))
+              contents.session.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] },
+                  (_, reply) => reply({ cancel: true }))
+              contents.session.setPermissionRequestHandler((_, __, reply) => reply(false))
+              contents.setWindowOpenHandler(({ url, frameName }) =>
+                  url === 'about:blank' && frameName.startsWith('qa-') ? {
+                      action: 'allow', overrideBrowserWindowOptions: { show: false, focusable: false, width: 1240, height: 820,
+                          webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false } }
+                  } : { action: 'deny' })
+
+              const child = spawn(process.env.QA_BUN_EXE, [join(__dirname, 'backend.ts'), String(initial)],
+                  { cwd: process.cwd(), windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] })
+              const jobs = new Map()
+              let next = 0
+              child.on('error', fail)
+              child.on('exit', code => { if (!closing) fail(Error('Unexpected bridge exit ' + code)) })
+              app.on('will-quit', () => child.stdin.end())
+              await new Promise(resolve => {
+                  createInterface({ input: child.stdout }).on('line', raw => {
+                      let msg
+                      try { msg = JSON.parse(raw) } catch { return }
+                      if (msg.ready) return resolve()
+                      if (msg.event) { if (!win.isDestroyed()) contents.send('devscope:assistant:event', { event: msg.event }); return }
+                      const job = jobs.get(msg.id)
+                      if (!job) return
+                      jobs.delete(msg.id)
+                      if (msg.error) { job.reject(Error(msg.error)); fail(msg.error) }
+                      else job.resolve(msg.result)
+                  })
+              })
+              const invoke = (name, args = []) => new Promise((resolve, reject) => {
+                  const id = ++next
+                  jobs.set(id, { resolve, reject })
+                  child.stdin.write(JSON.stringify({ id, name, args }) + '\n')
+              })
+              const restored = fixture(initial)
+              const snapshot = await invoke('init')
+              const status = { available: true, connected: true, selectedSessionId: restored.session,
+                  activeThreadId: restored.thread, state: 'idle', reason: null }
+              const prefs = { revision: 1, desktopLegacyMigrationComplete: true,
+                  settings: { appearanceThemeMode: 'dark', appearanceDarkTheme: 'vercel',
+                      appearanceUiFont: 'Inter', appearanceCodeFont: 'JetBrains Mono',
+                      assistantRuntimeMode: 'auto-review', assistantFollowUpPredictionEnabled: false } }
+              const setup = { status: 'completed', accessAllowed: true, showOnboarding: false, blockedReason: null,
+                  detectedSchemaVersion: 1, recovery: null, record: { schemaVersion: 1, flowVersion: 2, revision: 0,
+                      status: 'completed', currentStep: 'review',
+                      completedSteps: ['welcome', 'connect-openai', 'appearance', 'projects', 'review'],
+                      data: { projects: { projectsFolder: home } } } }
+              const api = async (channel, args) => {
+                  if (channel === 'devscope:nativeOverlay:prepare') return { success: true, frameName: 'qa-' + args[0].kind }
+                  if (channel.startsWith('devscope:nativeOverlay:')) return { success: true }
+                  if (channel === 'zyra:onboarding:get-state') return { success: true, snapshot: setup }
+                  if (channel.startsWith('zyra:preferences:')) return { success: true, snapshot: prefs }
+                  if (channel === 'window:getRuntimeInfo') return { platform: 'win32', appName: 'Zyra',
+                      appVersion: '0.8.0', isPackaged: true, channel: 'development' }
+                  if (channel.startsWith('window:is')) return false
+                  if (channel.startsWith('devscope:assistant:')) {
+                      const method = channel.split(':').at(-1)
+                      if (['getHistoryPage', 'getThreadDetailBootstrap', 'selectedConfigurationSequence'].includes(method)) return invoke(method, args)
+                      if (method === 'selectSession') {
+                          const result = await invoke(method, args)
+                          status.selectedSessionId = args[0]
+                          status.activeThreadId = args[0].replace('page-', 'tab-')
+                          return result
+                      }
+                      if (method === 'getSnapshot') return invoke('init')
+                      if (method === 'bootstrap') return { status, snapshot: await invoke('init') }
+                      if (method === 'getStatus') return status
+                      if (method === 'listModels') return { success: true, models: snapshot.knownModels }
+                      if (method === 'listProjects') return { success: true, catalog: { migrationVersion: 0, projects: [], candidates: [] } }
+                      if (method === 'listPromptResources') return { success: true, resources: { skills: [], commands: [], plugins: [] } }
+                      if (method === 'permissionCommands') return []
+                      if (method === 'getFleetSnapshot') return { success: true, snapshot: null }
+                      if (method === 'getSessionTurnUsage') return { success: true, sessionTurnUsage: null }
+                      if (['setThreadView', 'subscribe', 'unsubscribe', 'markThreadRead', 'markThreadSeen', 'updateSessionConfiguration'].includes(method)) return { success: true }
+                      if (/^(prompt|sendMessage|submitMessage|sendTurn)$/i.test(method)) fail(Error('Unexpected submission'))
+                  }
+                  return { success: false, error: 'Unavailable in probe' }
+              }
+              const channels = new Set(readFileSync(preload, 'utf8').match(/\b[\w-]+:[\w:.-]+/ig))
+              for (const name of channels) if (!name.startsWith('ELECTRON_')) ipcMain.handle(name, (_, ...args) => api(name, args))
+
+              const samples = []
+              async function sample(index, group) {
+                  const expression = '(' + observe.toString() + ')(' + JSON.stringify(fixture(index)) + ',' + JSON.stringify(group) + ')'
+                  const result = await contents.executeJavaScript(expression)
+                  if (result.failed) throw Error('Probe timeout ' + JSON.stringify(result.diag))
+                  samples.push(result)
+                  await wait(group === 'restore' ? 260 : 95)
+              }
+              await win.loadFile(join(bundle, 'renderer', 'index.html'), { hash: '/assistant' })
+              await sample(initial, 'restore')
+              for (const group of ['first', 'repeat']) {
+                  for (let i = 1; i < 8; i++) await sample((initial + 8 - i) % 8, group)
+              }
+              assert.equal(win.isVisible() || win.isFocused(), false)
+              const stats = await invoke('stats')
+              assert.equal(stats.selected, 14)
+              assert.ok(stats.catalog.length >= 8 && stats.detail.length >= 8 && stats.reads >= 8, JSON.stringify(stats))
+              writeFileSync(join(home, 'samples.json'), JSON.stringify({ samples, stats }), { flag: 'wx' })
+              closing = true
+              child.stdin.end(JSON.stringify({ id: ++next, name: 'stop', args: [] }) + '\n')
+              win.destroy()
+              app.exit(0)
+          }).catch(fail)
+          ZYRA_CODE
+      - name: Write isolated probe module
+        shell: bash
+        run: |
+          cat > probe/run.cjs <<'ZYRA_CODE'
+          'use strict'
+          const assert = require('node:assert/strict')
+          const { assertHosted } = require('./shared.cjs')
+          assertHosted()
+          const { metrics, summary, summarize } = require('./summarize.cjs')
+          const { join, resolve } = require('node:path')
+          const { createRequire } = require('node:module')
+          const { mkdirSync, mkdtempSync, readFileSync, existsSync } = require('node:fs')
+          const { spawnSync } = require('node:child_process')
+          const [base, trial, count] = process.argv.slice(2)
+          assert.deepEqual([base, trial], ['base', 'trial'])
+          const rounds = Number(count)
+          assert.ok(Number.isInteger(rounds) && rounds > 0 && rounds <= 32)
+          const rows = { base: [], trial: [] }
+          const stats = { base: [], trial: [] }
+          const bun = process.env.QA_BUN_EXE
+          assert.ok(bun && existsSync(bun))
+          const parent = mkdtempSync(join(process.env.RUNNER_TEMP, 'controls-'))
+          const vars = ['SystemRoot','ComSpec','PATH','PATHEXT','SystemDrive','WINDIR','NUMBER_OF_PROCESSORS',
+              'PROCESSOR_ARCHITECTURE','GITHUB_ACTIONS','GITHUB_REPOSITORY','GITHUB_REF','RUNNER_OS']
+          const inherited = Object.fromEntries(vars.filter(k => process.env[k]).map(k => [k,process.env[k]]))
+          function run(name, pair) {
+              const root = resolve(name)
+              const electron = createRequire(join(root, 'desktop', 'package.json'))('electron')
+              const home = join(parent, name + '-' + pair)
+              for (const child of ['profile','appdata','local','tmp','state','pi','codex']) mkdirSync(join(home,child), {recursive:true})
+              const env = { ...inherited, HOME: home, USERPROFILE: home, TEMP: join(home,'tmp'), TMP: join(home,'tmp'),
+                  APPDATA: join(home,'appdata'), LOCALAPPDATA: join(home,'local'), PI_CODING_AGENT_DIR: join(home,'pi'),
+                  CODEX_HOME: join(home,'codex'), ZYRA_ROOT: root, ZYRA_DATA_ROOT: home, ZYRA_STATE_DIR: join(home,'state'),
+                  ZYRA_ANALYTICS_ENABLED: '0', ZYRA_OFFLINE: '1', NODE_ENV: 'production', QA_BUN_EXE: bun }
+              const initial = (7 - pair % 8)
+              const job = spawnSync(electron, [join(__dirname,'renderer.cjs'), String(initial)],
+                  { env, cwd: root, windowsHide: true, stdio: 'inherit', timeout: 175000 })
+              if (job.error) throw job.error
+              assert.equal(job.status, 0, 'Failed ' + name + ' pair ' + pair)
+              const result = JSON.parse(readFileSync(join(home, 'samples.json'), 'utf8'))
+              assert.equal(result.samples.length, 15)
+              for (const r of result.samples) {
+                  for (const key of metrics) assert.ok(Number.isFinite(r[key]) && r[key] >= 0)
+                  assert.ok(r.together >= r.controls && r.together >= r.reply)
+                  rows[name].push({ ...r, pair })
+              }
+              stats[name].push(result.stats)
+              console.log('PERF_VISITS', JSON.stringify({ name, pair, visits: result.samples.map(s => [s.idx, s.controls, s.reply]) }))
+          }
+          for (let pair = 0; pair < rounds; pair++) {
+              for (const name of pair % 2 ? ['trial','base'] : ['base','trial']) run(name, pair)
+          }
+          console.log('PERF_DESKTOP_ORDER p50, p95 nearest-rank, max in milliseconds. Each visit is [fixture index, controls, reply].')
+          summarize(rows)
+          for (const name of ['base','trial']) for (const key of ['catalog','detail']) {
+              const v = stats[name].flatMap(s => s[key])
+              console.log('PERF_BRIDGE_MS', JSON.stringify({ name, key, n: v.length, ms: summary(v) }))
+          }
+          ZYRA_CODE
+      - name: Write isolated probe module
+        shell: bash
+        run: |
+          cat > probe/shared.cjs <<'ZYRA_CODE'
+          'use strict'
+
+          // Test-only values. Keep the expected labels independent of application formatters.
+          function fixture(index) {
+              const sol = index % 2 === 0
+              const [mode, permission] = [
+                  ['auto-review', 'Auto'], ['approval-required', 'Supervised'],
+                  ['edits-only', 'Edits'], ['full-access', 'Full']
+              ][index % 4]
+              const tier = index === 3 || index === 4 ? 'default' : sol ? 'ultrafast' : 'priority'
+              return {
+                  index, long: index % 4 >= 2, id: 'bench-' + index,
+                  title: 'Studio ' + index, thread: 'tab-' + index, session: 'page-' + index,
+                  model: sol ? 'openai-codex/gpt-6.2-sol' : 'openai-codex/gpt-6.3-astra',
+                  label: sol ? 'GPT-6.2-Sol' : 'GPT-6.3-Astra',
+                  effort: sol ? 'high' : 'low', effortLabel: sol ? 'High' : 'Light',
+                  mode, permission, tier, speed: tier === 'default' ? '' : sol ? 'Ultra Fast' : 'Fast',
+                  turns: 40, final: 'All checks passed in workspace ' + index + '.'
+              }
+          }
+
+          function assertHosted() {
+              const { GITHUB_ACTIONS, GITHUB_REPOSITORY, GITHUB_REF, RUNNER_OS } = process.env
+              if (GITHUB_ACTIONS !== 'true' || GITHUB_REPOSITORY !== 'elsondev2/zyra' ||
+                  GITHUB_REF !== 'refs/heads/checks/zyra-dec26-perf' || RUNNER_OS !== 'Windows' ||
+                  process.platform !== 'win32') throw Error('Only for the isolated hosted Windows worker')
+          }
+          module.exports = { fixture, assertHosted }
+          ZYRA_CODE
+      - name: Write isolated probe module
+        shell: bash
+        run: |
+          cat > probe/summarize.cjs <<'ZYRA_CODE'
+          'use strict'
+          const assert = require('node:assert/strict')
+          const n1 = x => Math.round(x * 10) / 10
+          const metrics = ['route', 'model', 'speed', 'effort', 'permission', 'controls', 'reply', 'together']
+          function summary(numbers) {
+              assert.ok(numbers.length > 0 && numbers.every(Number.isFinite))
+              const v = [...numbers].sort((a,b) => a-b)
+              const middle = Math.floor(v.length / 2)
+              return [n1(v.length % 2 ? v[middle] : (v[middle - 1] + v[middle]) / 2),
+                  n1(v[Math.ceil(v.length * .95) - 1]), n1(v.at(-1))]
+          }
+
+          function summarize(rows) {
+              for (const group of ['restore', 'first', 'repeat']) {
+                  for (const size of ['all', 'small', 'large']) {
+                      const select = name => rows[name].filter(r => r.group === group && (size === 'all' || r.large === (size === 'large')))
+                      const before = select('base'), after = select('trial')
+                      if (!before.length && !after.length) continue
+                      assert.equal(before.length, after.length)
+                      for (let i = 0; i < before.length; i++) {
+                          assert.equal(before[i].idx, after[i].idx)
+                          assert.equal(before[i].pair, after[i].pair)
+                      }
+                      const plan = { group, size, n: before.length }
+                      for (const [name, values] of [['base', before], ['trial', after]]) {
+                          const out = { ...plan, name }
+                          for (const key of metrics) out[key] = summary(values.map(x => x[key]))
+                          out.incorrectVisits = values.filter(r => r.incorrect).length
+                          out.hiddenVisits = values.filter(r => r.hidden).length
+                          out.lostVisits = values.filter(r => r.lost).length
+                          out.alreadyVisible = values.filter(r => r.controls === r.firstSample).length
+                          out.earliestObservation = summary(values.map(r => r.firstSample))
+                          console.log('PERF_DESKTOP', JSON.stringify(out))
+                          if (size === 'all') for (const key of ['controls', 'reply']) {
+                              const slow = [...values].sort((a,b) => b[key] - a[key]).slice(0, 3)
+                              console.log('PERF_SLOW', JSON.stringify({ group, name, key, slow }))
+                          }
+                      }
+                      const elapsed = { ...plan }
+                      for (const key of ['controls', 'reply', 'together']) {
+                          const delta = after.map((r,i) => r[key] - before[i][key])
+                          elapsed[key] = { pairedDelta: summary(delta), faster: delta.filter(t => t < 0).length }
+                      }
+                      console.log('PERF_PAIRED', JSON.stringify(elapsed))
+                  }
+              }
+          }
+          module.exports = { metrics, summary, summarize }
+          ZYRA_CODE
+      - name: Sample twenty counterbalanced pairs with fresh profiles
+        shell: pwsh
+        run: |
+          $env:QA_BUN_EXE = (Get-Command bun.exe -CommandType Application).Source
+          node probe/run.cjs base trial 20
+
