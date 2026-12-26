@@ -9,7 +9,7 @@ on:
         description: Exact reviewed justelson/zyra commit
       suite:
         type: choice
-        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded, shards, isolation, controls, witness, profiles]
+        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded, shards, isolation, controls, witness, profiles, cold]
         required: true
         description: Validation group
 permissions:
@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   check:
-    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded","shards","isolation","controls","witness","profiles"]'), inputs.suite)
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded","shards","isolation","controls","witness","profiles","cold"]'), inputs.suite)
     strategy:
       fail-fast: false
       matrix:
@@ -746,6 +746,68 @@ jobs:
           NODE
           git diff --exit-code
 
+
+  cold:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'cold'
+    runs-on: windows-2025
+    timeout-minutes: 14
+    env:
+      SHA: ${{ inputs.source_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: justelson/zyra
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+      - name: Confirm isolated candidate
+        shell: bash
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]] && test "$(git rev-parse HEAD)" = "$SHA"'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.0'
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
+      - name: Compare first Windows startup inside disposable child environments
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import {spawnSync} from 'node:child_process'
+          import {tmpdir} from 'node:os'
+          import {join} from 'node:path'
+          import {mkdtempSync,mkdirSync} from 'node:fs'
+          const child = `
+            import {prepareWindowsShellSupervisor} from './src/windows-shell-supervisor.mjs'
+            import {channel} from 'node:diagnostics_channel'
+            let size=0
+            channel('child_process').subscribe(({process:child})=> {
+              child.once('spawn',()=>{child.stderr?.on('data',b=>{size+=b.length})})
+            })
+            try {
+              await prepareWindowsShellSupervisor()
+              console.log('ready')
+            } catch(err) {
+              console.log(JSON.stringify({killed:!!err.killed,signal:err.signal,stderrSize:size,code:typeof err.code==='number'?err.code:'other'}))
+              process.exitCode=1
+            }
+          `
+          const env=process.env
+          const plumbing=/^(PATH|SYSTEMROOT|WINDIR|COMSPEC|PATHEXT|TEMP|TMP)$/i
+          const extras=['SYSTEMDRIVE','ProgramFiles','ProgramFiles(x86)','ProgramW6432','ProgramData','ALLUSERSPROFILE','PSModulePath','OS','NUMBER_OF_PROCESSORS','PROCESSOR_ARCHITECTURE','CommonProgramFiles','CommonProgramFiles(x86)','CommonProgramW6432','COMPUTERNAME']
+          for(const [key,keys] of Object.entries({minimal:[],standard:extras,drive:['SYSTEMDRIVE'],modules:['PSModulePath'],programs:extras.filter(x=>/program/i.test(x)),platform:['OS','PROCESSOR_ARCHITECTURE','NUMBER_OF_PROCESSORS','COMPUTERNAME']})) {
+            const t=mkdtempSync(join(tmpdir(),'zyra-observe-'))
+            const isolated=Object.fromEntries(Object.entries(env).filter(([k])=>plumbing.test(k)||keys.some(x=>x.toLowerCase()===k.toLowerCase())))
+            Object.assign(isolated,{HOME:t,USERPROFILE:t,APPDATA:join(t,'appdata'),LOCALAPPDATA:join(t,'local'),TEMP:t,TMP:t})
+            for(const f of ['APPDATA','LOCALAPPDATA'])mkdirSync(isolated[f])
+            const start=performance.now()
+            const result=spawnSync(process.execPath,['--input-type=module','--eval', child],{windowsHide:true,timeout:22000,env:isolated,encoding:'utf8'})
+            console.log('PERF_COLD',JSON.stringify({key,status:result.status,ms:Math.round(performance.now()-start),out:result.stdout.trim()==='ready'?'ready':result.stdout.startsWith('{"killed":')?JSON.parse(result.stdout):'failed'}))
+          }
+          NODE
+      - name: Run the exact permissions fixture with a fresh supervisor prepared before worker isolation
+        shell: bash
+        run: |
+          node --input-type=module -e "import {prepareWindowsShellSupervisor as check} from './src/windows-shell-supervisor.mjs'; await check();"
+          node scripts/test-agent-permission-replay.mjs
 
   controls:
     if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'controls'
