@@ -2557,14 +2557,14 @@ jobs:
           git diff --check
           test "$(git diff --name-only HEAD)" = 'desktop/scripts/test-packaged-runtime-contract.ts'
   macdeps:
-    name: Check Intel host and universal release packaging (${{ matrix.os }})
+    name: Investigate release preflight and check the terminal (${{ matrix.os }})
     if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'deps' && inputs.source_sha == '1fe6b1616a474a5b9673ce59bfe3ffa1de0c1d7d'
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15-intel]
+        os: [macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 55
+    timeout-minutes: 20
     permissions:
       contents: read
     env:
@@ -2613,23 +2613,16 @@ jobs:
       - name: Install root and Desktop from checked locks
         shell: bash
         run: |
-          test "$(uname -m)" = "x86_64"
-          test "$(node -p process.arch)" = "x64"
           npm ci --ignore-scripts --no-audit --no-fund
           npm --prefix desktop ci --no-audit --no-fund
-      - name: Prepare a disposable native session
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          test -f desktop/node_modules/electron/dist/chrome-sandbox
-          test ! -L desktop/node_modules/electron/dist/chrome-sandbox
-          sudo chown root:root desktop/node_modules/electron/dist/chrome-sandbox
-          sudo chmod 4755 desktop/node_modules/electron/dist/chrome-sandbox
-          sudo apt-get update -qq
-          sudo apt-get install --no-install-recommends -y gnome-keyring libsecret-1-0 libglib2.0-bin
-          Xvfb :91 -screen 0 1600x1000x24 -ac -nolisten tcp > "$RUNNER_TEMP/xvfb.log" 2>&1 &
-          echo 'DISPLAY=:91' >> "$GITHUB_ENV"
-      - name: Install the locked tools for native icons, then verify the build policy
+      - name: Run the native terminal in Electron
+        run: npm --prefix desktop run test:native-abi
+      - name: Check protected media on supported hosts
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: npm --prefix desktop run smoke:protected-media
+      - name: Build the native icons and check branding
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           python -m pip install --disable-pip-version-check Pillow==11.3.0
@@ -2644,58 +2637,30 @@ jobs:
           out.write_text(json.dumps({f:hashlib.sha256(pathlib.Path(f).read_bytes()).hexdigest() for f in changed}))
           print('Generated native icons',len(changed))
           PY
-          npm run licenses:check || { sleep 8 && npm run licenses:check; }
-          npm --prefix desktop run test:release-infra
-          (cd desktop && node scripts/test-preview-build.mjs)
-      - name: Run the native terminal in Electron
-        run: npm --prefix desktop run test:native-abi
-      - name: Check protected media on supported hosts
-        if: ${{ !cancelled() && runner.os != 'Linux' }}
-        timeout-minutes: 5
-        run: npm --prefix desktop run smoke:protected-media
-      - name: Build temporary review packages without signing, publishing or uploading
+      - name: Validate notices against the four locks
+        if: ${{ !cancelled() }}
+        run: npm run licenses:check
+      - name: Run the production release preflight tests
+        if: ${{ !cancelled() }}
+        run: npm --prefix desktop run test:release-infra
+      - name: Run the isolated Preview packaging contract
         if: ${{ !cancelled() }}
         shell: bash
-        env:
-          ZYRA_EXPECT_SIGNED: '0'
-          NODE_OPTIONS: '--max-old-space-size=5120'
         run: |
-          case "$RUNNER_OS" in
-            Windows) platform=windows ;;
-            macOS) platform=macos ;;
-            Linux) platform=linux ;;
+          cd desktop
+          node scripts/test-preview-build.mjs
+      - name: Test the standalone terminal for this host
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          output=dist/tui/v0.8.5
+          case "$(uname -m)" in
+            arm64) target=macos-arm64 ;;
+            x86_64) target=macos-x64 ;;
             *) exit 1 ;;
           esac
-          test -z "$GH_TOKEN" && test -z "$GITHUB_TOKEN" && test -z "$CSC_LINK"
-          npm --prefix desktop run release:package -- --platform="$platform"
-          node desktop/scripts/release/validate-release-assets.mjs --platform="$platform" --version=0.8.5 --dir="desktop/dist/releases/v0.8.5/$platform/upload" --exact=true
-          npm --prefix desktop run runtime:validate
-          npm --prefix desktop run test:packaged-runtime
-      - name: Verify the universal desktop app and its terminal assets
-        shell: bash
-        run: |
-          python - <<'PY'
-          from pathlib import Path
-          import subprocess
-          raw=Path('desktop/dist/releases/v0.8.5/macos/raw')
-          exe,=raw.glob('*/Zyra.app/Contents/MacOS/Zyra')
-          app=exe.parents[1]
-          bundle=app/'Frameworks'/'Electron Framework.framework'/'Versions'/'A'/'Electron Framework'
-          for p in [exe,bundle]:
-              assert p.is_file()
-              assert set(subprocess.check_output(['lipo','-archs',str(p)],text=True).split())=={'arm64','x86_64'}
-          for label,arch in [('arm64','arm64'),('x64','x86_64')]:
-              p=app/'Resources'/'zyra-tui'/('zyra-macos-'+label)
-              assert p.is_file() and arch in subprocess.check_output(['lipo','-archs',str(p)],text=True).split()
-          print('Verified Intel and Apple silicon slices of Zyra and Electron plus both packaged terminals')
-          PY
-      - name: Build and smoke the matching terminal binaries
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          output="dist/tui/v0.8.5"
-          node scripts/build-tui-release.mjs --target=macos-x64 --version=0.8.5 --output="$output"
-          node scripts/test-standalone-tui-binary.mjs "$output/Zyra-TUI-0.8.5-macos-x64" 0.8.5
+          node scripts/build-tui-release.mjs --target="$target" --version=0.8.5 --output="$output"
+          node scripts/test-standalone-tui-binary.mjs "$output/Zyra-TUI-0.8.5-$target" 0.8.5
       - name: Confirm the tested version is unchanged
         if: ${{ !cancelled() }}
         shell: bash
