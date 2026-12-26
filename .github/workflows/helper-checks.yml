@@ -437,6 +437,7 @@ jobs:
           for i in 1 2 3; do
             run_test node scripts/test-product-analytics.mjs
           done
+          run_test node scripts/test-async-user-input.mjs
           run_test npm run check:quick
           run_test npm run privacy-check
           run_test npm run runtime:check
@@ -448,6 +449,12 @@ jobs:
           done
           run_test node scripts/test-harness-usage.mjs
           run_test node scripts/test-assistant-request-persistence.mjs
+          run_test npm run test:file-delete-index
+          run_test bun scripts/test-assistant-paged-history.ts
+          run_test bun scripts/test-assistant-persistence-message-phase.ts
+          run_test bun scripts/test-assistant-fleet-contract.tsx
+          run_test bun scripts/test-product-analytics-contract.ts
+          run_test node scripts/test-preview-build.mjs
           run_test bun scripts/test-assistant-history-persistence.ts
           run_test node scripts/test-preview-behavior-plan.mjs
           run_test node scripts/test-release-resource-preparation.mjs
