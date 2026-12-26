@@ -2624,25 +2624,12 @@ jobs:
           npm --prefix mobile/gateway install --package-lock-only --ignore-scripts --no-audit --no-fund
           npm --prefix mobile/gateway update node-forge --package-lock-only --ignore-scripts --no-audit --no-fund
           npm --prefix extensions/zyra-browser-control install --package-lock-only --ignore-scripts --no-audit --no-fund
-          bun install --lockfile-only --ignore-scripts
-          python - <<'PY'
-          import pathlib,json,re
-          path=pathlib.Path('bun.lock')
-          content=path.read_text()
-          root=json.load(open('package-lock.json'))['packages']
-          for name in ['node-forge','zod']:
-              p=root['node_modules/'+name]
-              assert not p.get('dependencies') and p['integrity'].startswith('sha512-')
-              new='    "'+name+'": ["'+name+'@'+p['version']+'", "", {}, "'+p['integrity']+'"],'
-              content,count=re.subn('(?m)^    "'+name+'": .*$',new,content)
-              assert count==1
-          content,count=re.subn('(?m)^    "@google/genai/ws": .+\n\n','',content)
-          assert count==1
-          path.write_text(content)
-          PY
+          mkdir "$RUNNER_TEMP/lock-migration"
+          cp package.json package-lock.json "$RUNNER_TEMP/lock-migration/"
+          (cd "$RUNNER_TEMP/lock-migration" && bun install --lockfile-only --ignore-scripts)
+          cp "$RUNNER_TEMP/lock-migration/bun.lock" bun.lock
           bun install --frozen-lockfile --ignore-scripts
-          bun install --lockfile-only --ignore-scripts
-          bun install --frozen-lockfile --ignore-scripts
+          bun audit --production
           python - <<'PY'
           import pathlib,json
           text=pathlib.Path('bun.lock').read_text()
@@ -2702,6 +2689,8 @@ jobs:
             (cd "$dir" && npm audit --json --package-lock-only > "$file") || test "$?" = 1
             echo "All scopes $dir"
             jq -c '[.metadata.vulnerabilities, (.vulnerabilities|keys)]' "$file"
+            if [ "$dir" = desktop ]; then cp "$file" "$RUNNER_TEMP/evidence/desktop-all.json"; fi
+            if [ "$dir" = . ]; then cp "$file" "$RUNNER_TEMP/evidence/root-all.json"; fi
           done
           bun audit --production
       - name: Limit review output to the reviewed dependency records
