@@ -9,7 +9,7 @@ on:
         description: Exact reviewed justelson/zyra commit
       suite:
         type: choice
-        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded, shards, isolation, controls]
+        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded, shards, isolation, controls, witness]
         required: true
         description: Validation group
 permissions:
@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   check:
-    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded","shards","isolation","controls"]'), inputs.suite)
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded","shards","isolation","controls","witness"]'), inputs.suite)
     strategy:
       fail-fast: false
       matrix:
@@ -65,6 +65,16 @@ jobs:
         run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
       - name: Install isolated Desktop dependencies
         run: npm --prefix desktop ci --no-audit --no-fund --prefer-offline
+      - name: Install the normal Linux sandbox and ephemeral native test session
+        if: runner.os == 'Linux' && inputs.suite == 'full'
+        shell: bash
+        run: |
+          test -f desktop/node_modules/electron/dist/chrome-sandbox
+          test ! -L desktop/node_modules/electron/dist/chrome-sandbox
+          sudo chown root:root desktop/node_modules/electron/dist/chrome-sandbox
+          sudo chmod 4755 desktop/node_modules/electron/dist/chrome-sandbox
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y gnome-keyring libsecret-1-0 libglib2.0-bin
       - name: Launch virtual display for Linux
         if: runner.os == 'Linux'
         run: |
@@ -122,7 +132,13 @@ jobs:
         run: npm run check:core
       - name: Full offline validation
         if: ${{ !cancelled() && inputs.suite == 'full' }}
-        run: npm run check
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            dbus-run-session -- bash desktop/scripts/release/linux-native-test-session.sh npm run check
+          else
+            npm run check
+          fi
 
 
   bench:
@@ -361,15 +377,16 @@ jobs:
         working-directory: mobile/android
         shell: bash
         run: |
-          bash ./gradlew :app:testDebugUnitTest --tests dev.zyra.mobile.DraftHydrationTest --no-daemon --max-workers=2
+          bash ./gradlew :app:testDebugUnitTest --tests dev.zyra.mobile.DraftHydrationTest --tests dev.zyra.mobile.CacheQuotaTest --no-daemon --max-workers=2
           python - <<'PY'
           from pathlib import Path
           import xml.etree.ElementTree as et
-          reports=list(Path("app/build/test-results").rglob("TEST-dev.zyra.mobile.DraftHydrationTest.xml"))
-          assert reports
-          suite=et.parse(reports[0]).getroot()
-          assert int(suite.get("tests")) >= 4 and int(suite.get("skipped")) == int(suite.get("failures")) == int(suite.get("errors")) == 0
-          print("PERF_ANDROID",suite.get("tests"),"passed in",suite.get("time"))
+          for cls,minimum in [('DraftHydrationTest',4),('CacheQuotaTest',5)]:
+              reports=list(Path("app/build/test-results").rglob("TEST-dev.zyra.mobile."+cls+".xml"))
+              assert reports
+              suite=et.parse(reports[0]).getroot()
+              assert int(suite.get("tests")) >= minimum and int(suite.get("skipped")) == int(suite.get("failures")) == int(suite.get("errors")) == 0
+              print("PERF_ANDROID",cls,suite.get("tests"),"passed in",suite.get("time"))
           PY
   regression:
     if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'audit'
@@ -451,6 +468,9 @@ jobs:
           run_test node scripts/test-assistant-request-persistence.mjs
           run_test npm run test:file-delete-index
           run_test bun scripts/test-assistant-paged-history.ts
+          run_test bun scripts/test-assistant-composer-canonical-sync.ts
+          run_test bun scripts/test-assistant-thread-load.ts
+          run_test bun scripts/test-assistant-shell-startup.tsx
           run_test bun scripts/test-assistant-persistence-message-phase.ts
           run_test bun scripts/test-assistant-fleet-contract.tsx
           run_test bun scripts/test-product-analytics-contract.ts
@@ -614,6 +634,59 @@ jobs:
           }
           if(failures)throw Error(failures+' mock bridge runs failed')
           NODE
+
+  witness:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'witness'
+    runs-on: windows-2025
+    timeout-minutes: 14
+    env:
+      SHA: ${{ inputs.source_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: justelson/zyra
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+      - name: Confirm isolated candidate
+        shell: bash
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]] && test "$(git rev-parse HEAD)" = "$SHA"'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.0'
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
+      - name: Record only synthetic outcome categories for each child
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import {readFileSync, writeFileSync} from 'node:fs'
+          function add(file,marker,code) {
+            const old = readFileSync(file,'utf8')
+            if(!old.includes(marker))throw new Error('Probe location changed')
+            writeFileSync(file, old.replace(marker,code+marker))
+          }
+          add('scripts/fixtures/first-text-transport.mjs',"child.once('spawn', () => {",String.raw`
+            child.once('spawn', () => {
+              const op=child.spawnfile.match(/(supervisor-[a-f0-9]+|powershell|pwsh|bash|sh|node|cmd)(?:\.exe)?$/i)
+              const type=op?op[1].toLowerCase().split('-')[0]:'other'
+              record({kind:'observation',type,echo:child.spawnargs.some(s=>s.includes('ZYRA_LOCAL_SHELL_OK'))})
+              child.once('close',code=>record({kind:'childClose',type,code}))
+            })
+            child.once('error',error=>record({kind:'launchError',code:/^(ENOENT|EPERM|EACCES)$/.test(error.code)?error.code:'other'}))
+          `)
+          add('scripts/test-agent-permission-replay.mjs',"const wire = frames.filter",String.raw`
+            const result=turn.find(row=>row.role==='toolResult'&&row.toolName==='bash')
+            const data=JSON.stringify(result?.content||[])
+            const clues=['ZYRA_LOCAL_SHELL_OK','declined','denied','supervisor','Add-Type','powershell','exited','not found','EACCES','ENOENT','timeout','Cannot','path','EPERM','Windows','cwd','compile','blocked','unexpected','requires','invalid','timed out','access','Command failed'].filter(x=>data.toLowerCase().includes(x.toLowerCase()))
+            console.log('PERF_WITNESS',JSON.stringify({scenario:scenario.name,isError:result?.isError,clues,frameKinds:frames.map(f=>f.kind),diagnostics:frames.filter(f=>['observation','childClose','launchError'].includes(f.kind))}))
+          `)
+          NODE
+          fail=0
+          for i in 1 2; do
+            node scripts/test-agent-permission-replay.mjs || fail=1
+          done
+          exit $fail
+
 
   controls:
     if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'controls'
