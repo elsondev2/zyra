@@ -9,7 +9,7 @@ on:
         description: Exact reviewed justelson/zyra commit
       suite:
         type: choice
-        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded]
+        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded, shards]
         required: true
         description: Validation group
 permissions:
@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   check:
-    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded"]'), inputs.suite)
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded","shards"]'), inputs.suite)
     strategy:
       fail-fast: false
       matrix:
@@ -458,3 +458,72 @@ jobs:
             run_test npm run test:assistant-inspector-browser
           fi
           exit $fail
+
+  shards:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'shards'
+    name: Diagnostic behavior (${{ matrix.lane }})
+    runs-on: windows-2025
+    timeout-minutes: 22
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [checks-1, checks-2, checks-3, checks-4, control]
+    env:
+      SHA: ${{ inputs.source_sha }}
+      ZYRA_BUILD_DISTRIBUTION: preview
+      ZYRA_EXPECT_SIGNED: '0'
+      NODE_OPTIONS: --max-old-space-size=4096
+      ZYRA_TEST_SOFTWARE_RENDERING: '1'
+    steps:
+      - name: Validate source identity
+        shell: bash
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - name: Check out exact public Zyra commit
+        uses: actions/checkout@v4
+        with:
+          repository: justelson/zyra
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify checked out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.0'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-dotnet@v4
+        if: runner.os == 'Windows'
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install isolated root dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
+      - name: Install isolated Desktop dependencies
+        run: npm --prefix desktop ci --no-audit --no-fund --prefer-offline
+      - name: Confirm the plan matches every original behavior
+        run: node desktop/scripts/test-preview-behavior-plan.mjs
+      - name: Run the complete behavior plan or one independent shard
+        shell: pwsh
+        env:
+          LANE: ${{ matrix.lane }}
+        run: |
+          if ($env:LANE -ne 'control') { $env:ZYRA_PREVIEW_BEHAVIOR_SHARD = $env:LANE }
+          $timer = [System.Diagnostics.Stopwatch]::StartNew()
+          $matched = $false
+          npm --prefix desktop run test:dev-preview-behavior | ForEach-Object {
+            if ($_.Trim() -ceq "Preview shard complete: $env:LANE") { $matched = $true }
+            $_
+          }
+          $rc = $LASTEXITCODE
+          "PERF_SHARD $env:LANE $($timer.ElapsedMilliseconds) $rc"
+          if ($rc -ne 0) { exit $rc }
+          if ($env:LANE -ne 'control' -and !$matched) { throw 'Missing shard success marker' }
