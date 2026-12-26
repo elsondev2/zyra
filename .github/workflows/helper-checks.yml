@@ -253,3 +253,67 @@ jobs:
           writeFileSync('scripts/check-inventory-temporary.mjs',code)
           NODE
           node scripts/check-inventory-temporary.mjs full
+
+  syntax:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'syntax'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    timeout-minutes: 16
+    env:
+      SHA: ${{ inputs.source_sha }}
+      ZYRA_CHECK_CONCURRENCY: 3
+    steps:
+      - name: Validate source identity
+        shell: bash
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - name: Check out exact public Zyra commit
+        uses: actions/checkout@v4
+        with:
+          repository: justelson/zyra
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify checked out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.0'
+      - name: Check out reference validator
+        uses: actions/checkout@v4
+        with:
+          repository: justelson/zyra
+          ref: 00aee63c4f87ea1911b4b57a2fe907f0b2fb6c69
+          path: .control-syntax
+          persist-credentials: false
+          sparse-checkout: scripts/check.mjs
+          sparse-checkout-cone-mode: false
+      - name: Compare native and batched syntax checks
+        shell: bash
+        run: |
+          node scripts/test-check-module-syntax.mjs
+          node --input-type=module <<'NODE'
+          import {spawnSync} from 'node:child_process'
+          import {readFileSync,writeFileSync,appendFileSync} from 'node:fs'
+          import assert from 'node:assert/strict'
+          const src=readFileSync('scripts/check.mjs','utf8')
+          const old=readFileSync('.control-syntax/scripts/check.mjs','utf8')
+          const list=s=>s.split('const syntaxTargets = [')[1].split('];')[0]
+          assert(list(old).split('\n').map(x=>x.trim()).filter(Boolean).every(x=>list(src).includes(x)))
+          const before=old.replace(list(old),list(src))
+          writeFileSync('scripts/check-control.mjs',before)
+          const samples={before:[],after:[]}
+          for(let i=0;i<7;i++){
+            for(const mode of (i%2?['after','before']:['before','after'])) {
+              const start=performance.now()
+              const result=spawnSync(process.execPath,[mode==='before'?'scripts/check-control.mjs':'scripts/check.mjs','syntax'],{encoding:'utf8'})
+              if(result.status!==0)throw Error(result.stderr.slice(-1000))
+              samples[mode].push(Math.round(performance.now()-start))
+            }
+          }
+          console.log('PERF_SYNTAX',JSON.stringify(samples))
+          appendFileSync(process.env.GITHUB_STEP_SUMMARY,'## Identical syntax targets, elapsed milliseconds\n\n'+Object.entries(samples).map(([label,row])=>label+' '+row.join(', ')+' ms').join('\n\n'))
+          NODE
