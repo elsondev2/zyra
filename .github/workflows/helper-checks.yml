@@ -317,3 +317,129 @@ jobs:
           console.log('PERF_SYNTAX',JSON.stringify(samples))
           appendFileSync(process.env.GITHUB_STEP_SUMMARY,'## Identical syntax targets, elapsed milliseconds\n\n'+Object.entries(samples).map(([label,row])=>label+' '+row.join(', ')+' ms').join('\n\n'))
           NODE
+
+  android:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'audit'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    env:
+      SHA: ${{ inputs.source_sha }}
+    steps:
+      - name: Validate source identity
+        shell: bash
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - name: Check out exact public Zyra commit
+        uses: actions/checkout@v4
+        with:
+          repository: justelson/zyra
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify checked out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Verify Android chat draft and navigation contracts
+        working-directory: mobile/android
+        shell: bash
+        run: |
+          bash ./gradlew :app:testDebugUnitTest --tests dev.zyra.mobile.DraftHydrationTest --no-daemon --max-workers=2
+          python - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as et
+          reports=list(Path("app/build/test-results").rglob("TEST-dev.zyra.mobile.DraftHydrationTest.xml"))
+          assert reports
+          suite=et.parse(reports[0]).getroot()
+          assert int(suite.get("tests")) >= 4 and int(suite.get("skipped")) == int(suite.get("failures")) == int(suite.get("errors")) == 0
+          print("PERF_ANDROID",suite.get("tests"),"passed in",suite.get("time"))
+          PY
+  regression:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'audit'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    timeout-minutes: 25
+    env:
+      SHA: ${{ inputs.source_sha }}
+      ZYRA_CHECK_CONCURRENCY: 3
+      ZYRA_TEST_SOFTWARE_RENDERING: '1'
+    steps:
+      - name: Validate source identity
+        shell: bash
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - name: Check out exact public Zyra commit
+        uses: actions/checkout@v4
+        with:
+          repository: justelson/zyra
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify checked out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.0'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-dotnet@v4
+        if: runner.os == 'Windows'
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install isolated root dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
+      - name: Install isolated Desktop dependencies
+        run: npm --prefix desktop ci --no-audit --no-fund --prefer-offline
+      - name: Launch virtual display for Linux
+        if: runner.os == 'Linux'
+        run: |
+          Xvfb :91 -screen 0 1600x1000x24 -ac -nolisten tcp > "$RUNNER_TEMP/xvfb.log" 2>&1 &
+          echo 'DISPLAY=:91' >> "$GITHUB_ENV"
+      - name: Targeted regression tests with native paths and tools
+        shell: bash
+        run: |
+          fail=0
+          run_test() {
+            echo "PERF_TEST $*"
+            "$@" || { echo "::error::Failed $*"; fail=1; }
+          }
+          for name in zyra-filesystem-scope-runtime zyra-session-manager zyra-plugin-system zyra-plugin-runtime zyra-subagents thread-collaboration delegated-tasks visualization-resources agent-conversation-owner zyra-ui-render check-module-syntax agent-permission-replay runtime-ls; do
+            run_test node scripts/test-$name.mjs
+          done
+          for i in 1 2 3; do
+            run_test node scripts/test-product-analytics.mjs
+          done
+          run_test npm run check:quick
+          run_test npm run privacy-check
+          run_test npm run runtime:check
+          run_test git diff --check HEAD^ HEAD
+          cd desktop
+          run_test npm run typecheck
+          for name in test-browser-local-file-access.ts test-project-content-search-race.ts test-assistant-tool-approval.tsx test-assistant-project-migration.ts test-assistant-project-creation.ts test-usage-summary.ts; do
+            run_test bun scripts/$name
+          done
+          run_test node scripts/test-harness-usage.mjs
+          run_test node scripts/test-assistant-request-persistence.mjs
+          run_test bun scripts/test-assistant-history-persistence.ts
+          run_test node scripts/test-preview-behavior-plan.mjs
+          run_test node scripts/test-release-resource-preparation.mjs
+          if [ "$RUNNER_OS" = Windows ]; then
+            run_test node scripts/test-accessory-browser-sync.mjs --host-reduced-motion
+            run_test node scripts/test-accessory-browser-sync.mjs
+            run_test npm run test:developer-workflow
+            run_test npm run test:assistant-inspector-browser
+          fi
+          exit $fail
