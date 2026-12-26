@@ -9,7 +9,7 @@ on:
         description: Exact reviewed justelson/zyra commit
       suite:
         type: choice
-        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded, shards, isolation, controls, witness]
+        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded, shards, isolation, controls, witness, profiles]
         required: true
         description: Validation group
 permissions:
@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   check:
-    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded","shards","isolation","controls","witness"]'), inputs.suite)
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded","shards","isolation","controls","witness","profiles"]'), inputs.suite)
     strategy:
       fail-fast: false
       matrix:
@@ -686,6 +686,65 @@ jobs:
             node scripts/test-agent-permission-replay.mjs || fail=1
           done
           exit $fail
+
+
+  profiles:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'profiles'
+    runs-on: windows-2025
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        pass: [1, 2, 3]
+    env:
+      SHA: ${{ inputs.source_sha }}
+      BASE: 00aee63c4f87ea1911b4b57a2fe907f0b2fb6c69
+      PASS: ${{ matrix.pass }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: justelson/zyra
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.0'
+      - name: Confirm identity and dependencies
+        shell: bash
+        run: |
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] && test "$(git rev-parse HEAD)" = "$SHA"
+          test "$(git rev-parse HEAD^)" = "$BASE"
+          git diff --exit-code HEAD^ -- desktop/package*.json
+          npm --prefix desktop ci --no-audit --no-fund --prefer-offline
+      - name: Alternate original and changed native profile tests
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import {execFileSync,spawnSync} from 'node:child_process'
+          import {writeFileSync,readFileSync} from 'node:fs'
+          const files=['desktop/scripts/test-google-plugin-mcp-provisioning.mjs','desktop/scripts/fixtures/plugin-credential-profile-electron.cjs']
+          const before=files.map(f=>execFileSync('git',['show','HEAD^:'+f]))
+          const after=files.map(f=>readFileSync(f))
+          const counts={base:0,trial:0}
+          const pass=Number(process.env.PASS)
+          for(let i=1;i<=12;i++) {
+             for(const version of (i+pass)%2?['trial','base']:['base','trial']){
+                files.forEach((f,j)=>writeFileSync(f,(version==='trial'?after:before)[j]))
+                const t=performance.now()
+                const p=spawnSync(process.execPath,[files[0]],{encoding:'utf8',timeout:120000,windowsHide:true})
+                const ms=Math.round(performance.now()-t)
+                const ok=p.status===0 && p.stdout.includes('Google MCP')
+                if(!ok)counts[version]++
+                const hint=p.stderr?.match(/(?:Error: Credential profile fixture [\w\s()./-]+|AssertionError \[ERR_ASSERTION\]|code: '[A-Z_]+'|Error: [A-Z_]+)/)?.[0]?.trim().slice(0,120)
+                console.log("PERF_PROFILE",JSON.stringify({version,pass,i,ms,ok,status:p.status,hint}))
+             }
+          }
+          files.forEach((f,j)=>writeFileSync(f,after[j]))
+          console.log("PERF_SUMMARY",JSON.stringify(counts))
+          if(counts.trial) process.exitCode=1
+          NODE
+          git diff --exit-code
 
 
   controls:
