@@ -2557,7 +2557,7 @@ jobs:
           git diff --check
           test "$(git diff --name-only HEAD)" = 'desktop/scripts/test-packaged-runtime-contract.ts'
   resolve:
-    name: Check Desktop dependency selection (${{ matrix.os }})
+    name: Regenerate Windows Node notice (${{ matrix.os }})
     if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'deps' && inputs.source_sha == '1fe6b1616a474a5b9673ce59bfe3ffa1de0c1d7d'
     strategy:
       fail-fast: false
@@ -2614,50 +2614,67 @@ jobs:
         shell: bash
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
-          npm --prefix desktop ci --ignore-scripts --no-audit --no-fund
-      - name: Scope dependency pins to matching parent ranges
+          npm --prefix desktop ci --no-audit --no-fund
+      - name: Install remaining license sources and align the Windows package runtime
         shell: bash
         run: |
+          npm --prefix extensions/zyra-browser-control ci --ignore-scripts --no-audit --no-fund
+          npm --prefix mobile/gateway ci --ignore-scripts --no-audit --no-fund
           python - <<'PY'
-          import json,pathlib
-          p=pathlib.Path('desktop/package.json')
-          src=p.read_text()
-          x=json.loads(src)
-          overrides=x['overrides']
-          assert overrides['app-builder-lib'].pop('minimatch')=='11.0.27'
-          assert overrides.pop('@electron/universal')=={'minimatch':'11.0.27'}
-          overrides['minimatch@>=7 <11.0.8']='11.0.27'
-          assert 'engines' not in x
-          x={k:v for k,v in x.items() for k,v in ([(k,v),('engines',{'node':'^22.22.2 || ^24.15.0 || >=26.0.0'})] if k=='type' else [(k,v)])}
-          x=json.dumps(x,indent=4,ensure_ascii=False)+('\n' if src.endswith('\n') else '')
-          x=x.replace('"signExts": [\n                "!zyra-windows-x64.exe"\n            ]','"signExts": ["!zyra-windows-x64.exe"]').replace('"signIgnore": [\n                "zyra-tui/zyra-macos-(arm64|x64)$"\n            ]','"signIgnore": ["zyra-tui/zyra-macos-(arm64|x64)$"]')
-          p.write_text(x)
+          from pathlib import Path
+          path=Path('desktop/scripts/release/runtime-contract.mjs')
+          s=path.read_text()
+          assert s.count("export const NODE_RELEASE_RUNTIME_VERSION = '22.22.0'")==1
+          path.write_text(s.replace("export const NODE_RELEASE_RUNTIME_VERSION = '22.22.0'","export const NODE_RELEASE_RUNTIME_VERSION = '22.24.0'"))
           PY
-          cd desktop
-          npm install --package-lock-only --ignore-scripts --no-audit --no-fund --engine-strict
-          npm update minimatch --package-lock-only --ignore-scripts --no-audit --no-fund --engine-strict
-          npm ci --ignore-scripts --no-audit --no-fund --engine-strict
-          npm ls minimatch --all
-          npm ls --all > "$RUNNER_TEMP/npm-tree.txt"
-          npm audit --audit-level=low
-          npm audit --omit=dev --audit-level=low
-      - name: Validate license inventory and loader compatibility
-        if: ${{ !cancelled() }}
+          node --input-type=module -e "import assert from 'node:assert/strict';import { NODE_RELEASE_RUNTIME_VERSION } from './desktop/scripts/release/runtime-contract.mjs'; assert.equal(process.versions.node,NODE_RELEASE_RUNTIME_VERSION)"
+      - name: Regenerate notices from the same reviewed locks and pinned Node release
         shell: bash
         run: |
-          npm run licenses:check || { sleep 8 && npm run licenses:check; }
-          git diff --stat
+          node --input-type=module <<'JS'
+          import {createHash} from 'node:crypto'
+          import assert from 'node:assert/strict'
+          const standard=globalThis.fetch
+          globalThis.fetch=async (url, opts)=>{
+            const {origin,pathname}=new URL(url)
+            assert.equal(origin,'https://raw.githubusercontent.com')
+            const [,owner,repo,ref,...path]=pathname.split('/')
+            assert(['oven-sh/bun','nodejs/node','spdx/license-list-data'].includes(owner+'/'+repo))
+            const mirror='https://api.github.com/repos/'+owner+'/'+repo+'/contents/'+path.join('/')+'?ref='+encodeURIComponent(ref)
+            for(let i=0;i<6;i++){
+              const response=await standard(i%2?mirror:url,i%2?{headers:{...opts.headers,Accept:'application/vnd.github.raw+json'}}:opts)
+              if(response.ok){
+                const data=Buffer.from(await response.clone().arrayBuffer())
+                assert.ok(data.length>150 && !data.toString('utf8').includes('<!DOCTYPE html>'))
+                const digest=createHash('sha256').update(data).digest('hex')
+                if(owner==='nodejs')assert.equal(digest,'c738ae413cf561f174e34f6961f8ca458aae2369a73640dda6234c629b98bcc4')
+                console.log('Verified source',pathname,digest)
+                return response
+              }
+              console.log('Transient HTTP status',response.status,pathname)
+              if(response.status<500&&response.status!==429)throw Error(pathname+' '+response.status)
+              await new Promise(res=>setTimeout(res,1000*(i+1)))
+            }
+            throw Error('Missing license '+pathname)
+          }
+          await import('./scripts/generate-third-party-licenses.mjs')
+          JS
+          node scripts/generate-third-party-licenses.mjs --check
+          grep '^Bundled Node.js runtime: 22.24.0$' THIRD_PARTY_LICENSES.txt
           git diff --check
+          git diff --stat
+          git diff --binary --full-index -- THIRD_PARTY_LICENSES.txt desktop/scripts/release/runtime-contract.mjs > "$RUNNER_TEMP/node-review.patch"
+          test -s "$RUNNER_TEMP/node-review.patch"
+          sha256sum "$RUNNER_TEMP/node-review.patch"
+      - name: Confirm only the pinned version and generated notice changed
+        shell: bash
+        run: |
           test "$(git rev-parse HEAD)" = "$SRC"
           test "$(git write-tree)" = "$EXPECTED"
-          test "$(git diff --name-only)" = "$(printf '%s\n' desktop/package-lock.json desktop/package.json)"
-          git diff --binary --full-index -- desktop/package-lock.json desktop/package.json > "$RUNNER_TEMP/tools-fix.patch"
-          test -s "$RUNNER_TEMP/tools-fix.patch"
-          sha256sum "$RUNNER_TEMP/tools-fix.patch"
+          test "$(git diff --name-only)" = "$(printf '%s\n' THIRD_PARTY_LICENSES.txt desktop/scripts/release/runtime-contract.mjs)"
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
         with:
-          name: tools-fix
-          path: ${{ runner.temp }}/tools-fix.patch
+          name: node-license
+          path: ${{ runner.temp }}/node-review.patch
           retention-days: 2
           if-no-files-found: error
