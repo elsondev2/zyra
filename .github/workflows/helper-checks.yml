@@ -9,7 +9,7 @@ on:
         description: Exact reviewed justelson/zyra commit
       suite:
         type: choice
-        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded, shards, isolation, controls, witness, profiles, cold, phase, closing]
+        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded, shards, isolation, controls, witness, profiles, cold, phase, closing, overlap, fullclose]
         required: true
         description: Validation group
 permissions:
@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   check:
-    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded","shards","isolation","controls","witness","profiles","cold","phase","closing"]'), inputs.suite)
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded","shards","isolation","controls","witness","profiles","cold","phase","closing","overlap","fullclose"]'), inputs.suite)
     strategy:
       fail-fast: false
       matrix:
@@ -967,14 +967,103 @@ jobs:
           NODE
           git diff --exit-code
 
+  fullclose:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'fullclose'
+    name: Attribute parity failures to the child or parent (${{ matrix.pass }})
+    runs-on: windows-2025
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        pass: [1, 2, 3]
+    env:
+      SHA: ${{ inputs.source_sha }}
+      ZYRA_TEST_SOFTWARE_RENDERING: '1'
+    steps:
+      - name: Validate source identity
+        shell: bash
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - name: Check out exact public Zyra commit
+        uses: actions/checkout@v4
+        with:
+          repository: justelson/zyra
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify checked out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.0'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-dotnet@v4
+        if: runner.os == 'Windows'
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install isolated root dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
+      - name: Install isolated Desktop dependencies
+        run: npm --prefix desktop ci --no-audit --no-fund --prefer-offline
+      - name: Locate extension shutdown errors and compare a single quit path
+        working-directory: desktop
+        shell: bash
+        env:
+          PASS: ${{ matrix.pass }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { spawnSync } from 'node:child_process'
+          import { readFileSync, writeFileSync } from 'node:fs'
+          const main='scripts/fixtures/visualization-electron.cjs'
+          const harness='scripts/test-visualization-renderer.mjs'
+          const read=f=>readFileSync(f,'utf8')
+          const fixture=read(main), wrapper=read(harness)
+          const update=fixture.replace(/    window.destroy\(\)\r?\n    app.quit\(\)/, "    await window.loadURL('about:blank')\n    app.quit()")
+          const marker="process.on('exit',code=>console.log('NODE_EXIT',code))\n"+wrapper.replace("code => done(code ?? 1)", "(code,signal) => { console.log('CHILD_STATUS',code,signal); done(code ?? 1) }")
+          if (update===fixture || marker===wrapper) throw Error('Changed test surface')
+          const pass=Number(process.env.PASS)
+          let failures=0
+          try {
+            writeFileSync(harness,marker)
+            for(let i=0;i<10;i++) for(const key of (i+pass)%2?['control','probe']:['probe','control']){
+              writeFileSync(main,key==='control'?fixture:update)
+              const start=performance.now()
+              const p=spawnSync('bun',['run','test:browser-surface-parity'],{encoding:'utf8',timeout:115000,windowsHide:true})
+              const lines=(p.stdout||'').split(/\r?\n/)
+              const hint=lines.find(l=>l.startsWith('CHILD_STATUS'))||'missing'
+              const checked=lines.some(l=>l.startsWith('PASS: compact charts'))
+              const invalid=/PostQueuedCompletionStatus/.test(p.stderr||'')
+              const parentDone=lines.some(l=>l.startsWith('NODE_EXIT 0'))
+              const ok=!p.status&&p.status===0&&checked&&parentDone&&hint==='CHILD_STATUS 0 null'&&!invalid
+              if(!ok) failures++
+              console.log('PERF_EXIT',JSON.stringify({pass,i,key,ms:Math.round(performance.now()-start),checked,hint,parentDone,invalid,status:p.status,ok}))
+              if(!ok&&!invalid) console.log('PERF_DIAGNOSTIC',p.stderr.split(/\r?\n/).filter(l=>/^AssertionError|^Visualization fixture|^Error:/.test(l)).map(l=>l.slice(0,100)))
+            }
+          } finally {
+            writeFileSync(main,fixture)
+            writeFileSync(harness,wrapper)
+          }
+          if(failures)process.exitCode=1
+          NODE
+          git diff --exit-code
+
   controls:
-    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'controls'
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && (inputs.suite == 'controls' || inputs.suite == 'overlap')
     name: Compare composer and reply readiness on Windows
     runs-on: windows-2025
     timeout-minutes: 40
     env:
       SHA: ${{ inputs.source_sha }}
-      BASE_SHA: '00aee63c4f87ea1911b4b57a2fe907f0b2fb6c69'
+      BASE_SHA: ${{ inputs.suite == 'overlap' && 'a381413d457715cc2bd1176972edf1838a8fadd2' || '00aee63c4f87ea1911b4b57a2fe907f0b2fb6c69' }}
     steps:
       - name: Require two immutable commits
         shell: bash
@@ -1378,6 +1467,7 @@ jobs:
                               && !document.querySelector('[aria-label="Loading chat settings"]')
                           const t = Math.round((performance.now() - origin) * 10) / 10
                           result.frames++
+                          if (document.hidden) result.wasHidden = true
                           result.firstSample ??= t
                           if (isRestore) {
                               const opening = document.querySelector('[aria-label="Opening Zyra"]')
@@ -1531,6 +1621,7 @@ jobs:
                       status: 'completed', currentStep: 'review',
                       completedSteps: ['welcome', 'connect-openai', 'appearance', 'projects', 'review'],
                       data: { projects: { projectsFolder: home } } } }
+              let currentRead
               const api = async (channel, args) => {
                   if (channel === 'devscope:nativeOverlay:prepare') return { success: true, frameName: 'qa-' + args[0].kind }
                   if (channel.startsWith('devscope:nativeOverlay:')) return { success: true }
@@ -1541,7 +1632,12 @@ jobs:
                   if (channel.startsWith('window:is')) return false
                   if (channel.startsWith('devscope:assistant:')) {
                       const method = channel.split(':').at(-1)
-                      if (['getHistoryPage', 'getThreadDetailBootstrap', 'selectedConfigurationSequence'].includes(method)) return invoke(method, args)
+                      if (['getHistoryPage', 'getThreadDetailBootstrap', 'selectedConfigurationSequence'].includes(method)) {
+                          const read = currentRead
+                          const result = await invoke(method, args)
+                          if (read) read[method] ??= Math.round((performance.now() - read.begin) * 10) / 10
+                          return result
+                      }
                       if (method === 'selectSession') {
                           const result = await invoke(method, args)
                           status.selectedSessionId = args[0]
@@ -1568,7 +1664,11 @@ jobs:
               const samples = []
               async function sample(index, group) {
                   const expression = '(' + observe.toString() + ')(' + JSON.stringify(fixture(index)) + ',' + JSON.stringify(group) + ')'
+                  currentRead = { begin: performance.now() }
                   const result = await contents.executeJavaScript(expression)
+                  result.ackAtHost = currentRead.selectedConfigurationSequence
+                  result.detailAtHost = currentRead.getThreadDetailBootstrap
+                  currentRead = null
                   if (result.failed) throw Error('Probe timeout ' + JSON.stringify(result.diag))
                   samples.push(result)
                   await wait(group === 'restore' ? 260 : 95)
@@ -1656,7 +1756,8 @@ jobs:
               console.log('PERF_BOOT', JSON.stringify({ name, pair, ...result.samples[0] }))
               console.log('PERF_FIELDS', JSON.stringify({ name, pair, fields: result.samples.map(s => [
                   s.route, s.selectedInput, s.model, s.speed, s.effort, s.permission, s.hidden, s.placeholderSamples || 0,
-                  s.firstPlaceholder, s.lastPlaceholder, s.partialWrong || 0, s.incorrect, s.lost, s.heldMs
+                  s.firstPlaceholder, s.lastPlaceholder, s.partialWrong || 0, s.incorrect, s.lost, s.heldMs,
+                  !!s.wasHidden, s.ackAtHost, s.detailAtHost
               ]) }))
               console.log('PERF_VISITS', JSON.stringify({ name, pair, visits: result.samples.map(s => [s.idx, s.controls, s.reply]) }))
           }
