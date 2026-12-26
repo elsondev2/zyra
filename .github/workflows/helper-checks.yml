@@ -1,78 +1,113 @@
-name: Helper quick checks
-run-name: Quick checks ${{ inputs.source_sha }}
+name: Zyra isolated performance checks
+run-name: Perf ${{ inputs.suite }} ${{ inputs.source_sha }}
 on:
   workflow_dispatch:
     inputs:
-      source_repository:
-        description: Public source repository
-        required: true
-        default: justelson/zyra
-        type: string
       source_sha:
-        description: Exact source commit
+        type: string
         required: true
-        type: string
-      source_pr:
-        description: Original PR number for superseded quick-check cancellation
-        type: string
-      desktop_checks:
-        description: Include Desktop dependencies, typecheck and leaf contracts
-        type: boolean
-        default: true
+        description: Exact reviewed justelson/zyra commit
+      suite:
+        type: choice
+        options: [baseline, candidate, core, behavior, full, verify]
+        required: true
+        description: Validation group
 permissions:
   contents: read
 concurrency:
-  group: quick-${{ inputs.source_repository }}-${{ inputs.source_pr || 'manual' }}
-  cancel-in-progress: true
+  group: dec26-${{ inputs.source_sha }}-${{ inputs.suite }}
+  cancel-in-progress: false
 jobs:
-  quick:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+  check:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.suite == 'behavior' && '["windows-2025"]' || inputs.suite == 'core' && '["ubuntu-24.04"]' || '["ubuntu-24.04","windows-2025"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     env:
-      SOURCE_REPOSITORY: ${{ inputs.source_repository }}
-      SOURCE_SHA: ${{ inputs.source_sha }}
+      SHA: ${{ inputs.source_sha }}
+      MODE: ${{ inputs.suite }}
+      ZYRA_CHECK_CONCURRENCY: 3
     steps:
-      - name: Validate source request
-        env:
-          ALLOWED_SOURCE: ${{ vars.ZYRA_SOURCE_REPOSITORY || 'justelson/zyra' }}
-        run: |
-          test "$SOURCE_REPOSITORY" = "$ALLOWED_SOURCE"
-          test "$GITHUB_REPOSITORY" != "$ALLOWED_SOURCE"
-          [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
-      - name: Check out exact source
+      - name: Validate source identity
+        shell: bash
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - name: Check out exact public Zyra commit
         uses: actions/checkout@v4
         with:
-          repository: ${{ inputs.source_repository }}
+          repository: justelson/zyra
           ref: ${{ inputs.source_sha }}
           persist-credentials: false
-      - name: Verify checkout identity
-        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          fetch-depth: 2
+      - name: Verify checked out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SHA"
       - uses: actions/setup-node@v4
         with:
           node-version: '22.22.0'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.9
-      - name: Install core test dependencies
-        run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Install Desktop test dependencies
-        if: inputs.desktop_checks
-        run: npm --prefix desktop ci --no-audit --no-fund
-      - name: Quick core regression checks
-        run: npm run check:quick
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-dotnet@v4
+        if: runner.os == 'Windows'
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install isolated root dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
+      - name: Install isolated Desktop dependencies
+        run: npm --prefix desktop ci --no-audit --no-fund --prefer-offline
+      - name: Launch virtual display for Linux
+        if: runner.os == 'Linux'
+        run: |
+          Xvfb :91 -screen 0 1600x1000x24 -ac -nolisten tcp > "$RUNNER_TEMP/xvfb.log" 2>&1 &
+          echo 'DISPLAY=:91' >> "$GITHUB_ENV"
+      - name: Time ten independent local-contract passes
+        if: inputs.suite == 'baseline' || inputs.suite == 'candidate'
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import {spawnSync} from 'node:child_process'
+          import {existsSync,appendFileSync} from 'node:fs'
+          const samples = {}
+          let failures=0
+          for(let i=0;i<10;i++) for(const task of ['scripts/test-chat-loading.mjs','scripts/test-zyra-chat-index.mjs','scripts/test-zyra-session-file.mjs','scripts/test-zyra-session-manager.mjs','scripts/test-chat-catalog-file-locks.mjs','scripts/test-runtime-ls.mjs','mobile/gateway/test/mobile-history-budget.test.mjs','scripts/test-agent-server-tui-config-sync.mjs','desktop/scripts/test-harness-usage.mjs']) {
+            if(!existsSync(task)) { if(process.env.MODE==='baseline' && task.endsWith('test-runtime-ls.mjs'))continue;throw new Error('Missing '+task) }
+            const t=performance.now()
+            const p=spawnSync(process.execPath,[task],{encoding:'utf8',timeout:120000})
+            const ms=Math.round(performance.now()-t)
+            ;(samples[task]??=[]).push(ms)
+            if(p.status!==0) {failures++;console.error(task,i,p.status,p.stderr?.slice(-2000),p.stdout?.slice(-600))}
+          }
+          console.log('PERF_SAMPLES',JSON.stringify(samples))
+          appendFileSync(process.env.GITHUB_STEP_SUMMARY,'## Isolated contract timings\n\n| Test | Median ms | Worst ms |\n|---|---:|---:|\n'+Object.entries(samples).map(([name,x])=>{x.sort((a,b)=>a-b);return '| '+name+' | '+((x[4]+x[5])/2)+' | '+x.at(-1)+' |'}).join('\n')+'\n')
+          if(failures)throw new Error(failures+' failed passes')
+          NODE
+      - name: Quick and privacy checks
+        if: ${{ !cancelled() && inputs.suite != 'behavior' }}
+        run: |
+          npm run check:quick
+          npm run privacy-check
+          git diff --check HEAD^ HEAD
+        shell: bash
+      - name: Verify owned runtime sources and outputs
+        if: ${{ !cancelled() && inputs.suite != 'behavior' }}
+        run: npm run runtime:check
       - name: Desktop type contracts
-        if: inputs.desktop_checks
+        if: ${{ !cancelled() && inputs.suite != 'behavior' }}
         run: npm --prefix desktop run typecheck
-      - name: Available Desktop leaf contracts
-        if: inputs.desktop_checks
-        run: |
-          for target in test-preview-identity.ts test-assistant-agent-conversations.ts test-assistant-live-end-alignment.ts; do
-            if test -f "desktop/scripts/$target"; then bun "desktop/scripts/$target"; else echo "Source revision has no $target target"; fi
-          done
-      - name: Privacy and patch checks
-        run: npm run privacy-check && git diff --check
-      - name: Explain check scope
-        run: |
-          echo '## Quick source checks' >> "$GITHUB_STEP_SUMMARY"
-          echo "Source: \`$SOURCE_SHA\`" >> "$GITHUB_STEP_SUMMARY"
-          echo 'Syntax, fast core regressions, privacy and selected Desktop contracts. No installer, native matrix or full Desktop acceptance. Request full checks for broader verification.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Behavior checks without installer
+        if: ${{ !cancelled() && runner.os == 'Windows' && (inputs.suite == 'baseline' || inputs.suite == 'candidate' || inputs.suite == 'behavior') }}
+        run: npm --prefix desktop run test:dev-preview-behavior
+      - name: Full offline validation
+        if: ${{ !cancelled() && inputs.suite == 'full' }}
+        run: npm run check
+
