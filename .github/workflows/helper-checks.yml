@@ -9,7 +9,7 @@ on:
         description: Exact reviewed justelson/zyra commit
       suite:
         type: choice
-        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded, shards, isolation, controls, witness, profiles, cold, phase]
+        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded, shards, isolation, controls, witness, profiles, cold, phase, closing]
         required: true
         description: Validation group
 permissions:
@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   check:
-    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded","shards","isolation","controls","witness","profiles","cold","phase"]'), inputs.suite)
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded","shards","isolation","controls","witness","profiles","cold","phase","closing"]'), inputs.suite)
     strategy:
       fail-fast: false
       matrix:
@@ -473,6 +473,12 @@ jobs:
           run_test bun scripts/test-dictation-continuity.ts
           run_test bun scripts/test-assistant-thread-load.ts
           run_test bun scripts/test-assistant-shell-startup.tsx
+          run_test bun scripts/test-assistant-canonical-continuity.ts
+          run_test bun scripts/test-assistant-steering.ts
+          run_test bun scripts/test-assistant-steering-history.ts
+          run_test bun scripts/test-pi-assistant-lifecycle.ts
+          run_test npm run test:assistant-history
+          run_test npm run test:assistant-switching
           run_test bun scripts/test-assistant-chat-routing.ts
           run_test bun scripts/test-assistant-chat-search.ts
           run_test node scripts/test-sqlite-contention.mjs
@@ -872,6 +878,95 @@ jobs:
           if(counts.trial||counts.base) process.exitCode=1
           NODE
           git diff --exit-code
+
+  closing:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'closing'
+    name: Measure extension fixture exit (${{ matrix.pass }})
+    runs-on: windows-2025
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        pass: [1, 2, 3]
+    env:
+      SHA: ${{ inputs.source_sha }}
+      ZYRA_TEST_SOFTWARE_RENDERING: '1'
+    steps:
+      - name: Validate source identity
+        shell: bash
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - name: Check out exact public Zyra commit
+        uses: actions/checkout@v4
+        with:
+          repository: justelson/zyra
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify checked out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.0'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-dotnet@v4
+        if: runner.os == 'Windows'
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install isolated root dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
+      - name: Install isolated Desktop dependencies
+        run: npm --prefix desktop ci --no-audit --no-fund --prefer-offline
+      - name: Locate extension shutdown errors and compare a single quit path
+        working-directory: desktop
+        shell: bash
+        env:
+          PASS: ${{ matrix.pass }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { spawnSync } from 'node:child_process'
+          import { readFileSync, writeFileSync } from 'node:fs'
+          const main='scripts/fixtures/visualization-electron.cjs'
+          const harness='scripts/test-visualization-renderer.mjs'
+          const read=f=>readFileSync(f,'utf8')
+          const fixture=read(main), wrapper=read(harness)
+          const update=fixture.replace(/    window.destroy\(\)\r?\n    app.quit\(\)/, "    await window.loadURL('about:blank')\n    app.quit()")
+          const marker=wrapper.replace("code => done(code ?? 1)", "(code,signal) => { console.log('CHILD_STATUS',code,signal); done(code ?? 1) }")
+          if (update===fixture || marker===wrapper) throw Error('Changed test surface')
+          const pass=Number(process.env.PASS)
+          let failures=0
+          try {
+            writeFileSync(harness,marker)
+            for(let i=0;i<8;i++) for(const key of (i+pass)%2?['control','probe']:['probe','control']){
+              writeFileSync(main,key==='control'?fixture:update)
+              const start=performance.now()
+              const p=spawnSync(process.execPath,[harness,'--extension'],{encoding:'utf8',timeout:115000,windowsHide:true})
+              const lines=(p.stdout||'').split(/\r?\n/)
+              const hint=lines.find(l=>l.startsWith('CHILD_STATUS'))||'missing'
+              const checked=lines.some(l=>l.startsWith('PASS: compact charts'))
+              const invalid=/PostQueuedCompletionStatus/.test(p.stderr||'')
+              const ok=!p.status&&p.status===0&&checked&&hint==='CHILD_STATUS 0 null'&&!invalid
+              if(!ok) failures++
+              console.log('PERF_EXIT',JSON.stringify({pass,i,key,ms:Math.round(performance.now()-start),checked,hint,invalid,status:p.status,ok}))
+              if(!ok&&!invalid) console.log('PERF_DIAGNOSTIC',p.stderr.split(/\r?\n/).filter(l=>/^AssertionError|^Visualization fixture|^Error:/.test(l)).map(l=>l.slice(0,100)))
+            }
+          } finally {
+            writeFileSync(main,fixture)
+            writeFileSync(harness,wrapper)
+          }
+          if(failures)process.exitCode=1
+          NODE
+          git diff --exit-code
+
 
   controls:
     if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'controls'
