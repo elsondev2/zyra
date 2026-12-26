@@ -2624,6 +2624,7 @@ jobs:
           npm --prefix mobile/gateway install --package-lock-only --ignore-scripts --no-audit --no-fund
           npm --prefix mobile/gateway update node-forge --package-lock-only --ignore-scripts --no-audit --no-fund
           npm --prefix extensions/zyra-browser-control install --package-lock-only --ignore-scripts --no-audit --no-fund
+          bun install --lockfile-only --ignore-scripts
           python - <<'PY'
           import pathlib,json,re
           path=pathlib.Path('bun.lock')
@@ -2639,6 +2640,7 @@ jobs:
           assert count==1
           path.write_text(content)
           PY
+          bun install --frozen-lockfile --ignore-scripts
           bun install --lockfile-only --ignore-scripts
           bun install --frozen-lockfile --ignore-scripts
           python - <<'PY'
@@ -2661,6 +2663,7 @@ jobs:
           }
           NODE
       - name: Check updated production dependency records
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           result=0
@@ -2679,12 +2682,12 @@ jobs:
           npm --prefix desktop ci --ignore-scripts --no-audit --no-fund
           npm run licenses:generate
           npm run licenses:check
-      - name: Limit review output to the six dependency records
+      - name: Limit review output to the reviewed dependency records
         if: ${{ !cancelled() }}
         shell: bash
         run: |
           git diff --stat
-          git diff --binary --full-index -- package.json package-lock.json bun.lock desktop/package.json desktop/package-lock.json THIRD_PARTY_LICENSES.txt > "$RUNNER_TEMP/evidence/dependency.patch"
+          git diff --binary --full-index -- package.json package-lock.json bun.lock desktop/package.json desktop/package-lock.json THIRD_PARTY_LICENSES.txt mobile/gateway/package.json mobile/gateway/package-lock.json extensions/zyra-browser-control/package.json extensions/zyra-browser-control/package-lock.json > "$RUNNER_TEMP/evidence/dependency.patch"
           test -s "$RUNNER_TEMP/evidence/dependency.patch"
           ls -l "$RUNNER_TEMP/evidence"
       - uses: actions/upload-artifact@v4
