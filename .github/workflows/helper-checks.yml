@@ -9,7 +9,7 @@ on:
         description: Exact reviewed justelson/zyra commit
       suite:
         type: choice
-        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite]
+        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded]
         required: true
         description: Validation group
 permissions:
@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   check:
-    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite"]'), inputs.suite)
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded"]'), inputs.suite)
     strategy:
       fail-fast: false
       matrix:
@@ -194,13 +194,13 @@ jobs:
           git diff --check
 
   repeat:
-    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && (inputs.suite == 'pilot' || inputs.suite == 'repeat' || inputs.suite == 'suite')
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && (inputs.suite == 'pilot' || inputs.suite == 'repeat' || inputs.suite == 'suite' || inputs.suite == 'bounded')
     runs-on: windows-2025
     strategy:
       fail-fast: false
       max-parallel: 3
       matrix:
-        pass: ${{ fromJSON(inputs.suite == 'pilot' && '[1]' || inputs.suite == 'suite' && '[1,2,3,4,5,6,7,8,9,10]' || '[2,3,4,5,6,7,8,9,10]') }}
+        pass: ${{ fromJSON(inputs.suite == 'pilot' && '[1]' || inputs.suite == 'suite' && '[1,2,3,4,5,6,7,8,9,10]' || inputs.suite == 'bounded' && '[1,2,3,4,5,6,7,8]' || '[2,3,4,5,6,7,8,9,10]') }}
     timeout-minutes: 60
     env:
       SHA: ${{ inputs.source_sha }}
@@ -250,6 +250,21 @@ jobs:
           if (!code.includes('while (firstFailure === null)') || !code.includes('if (firstFailure) throw firstFailure;')) throw Error('Unexpected validation harness')
           // Observe the complete inventory when a single case fails, preserving command, order, cwd and exit status.
           code=code.replace('while (firstFailure === null)', 'while (true)').replace('firstFailure = error;', 'console.error("PERF_CASE_FAIL " + tasks[index].label + " " + error.message); firstFailure = error;').replace('if (firstFailure) throw firstFailure;', 'if (firstFailure) process.exitCode = 1;')
+          if (!code.includes('child.once("error", (error) => {')) throw Error('Unexpected runner')
+          const guard = [
+            'if (process.env.GITHUB_ACTIONS !== "true" || process.platform !== "win32") throw Error("Unexpected platform");',
+            'let deadlineExceeded = false;',
+            'const timer = setTimeout(() => {',
+            '  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;',
+            '  deadlineExceeded = true;',
+            '  console.error("PERF_CHILD_TIMEOUT " + task.label);',
+            '  const stop = spawn("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });',
+            '  stop.once("error", () => child.kill());',
+            '}, 180000);',
+            'child.once("exit", () => clearTimeout(timer));',
+            'child.once("error", () => clearTimeout(timer));'
+          ].join("\n")
+          code=code.replace('child.once("error", (error) => {',guard+'\nchild.once("error", (error) => {').replace('if (code === 0) {', 'if (!deadlineExceeded && code === 0) {')
           writeFileSync('scripts/check-inventory-temporary.mjs',code)
           NODE
           node scripts/check-inventory-temporary.mjs full
