@@ -2689,9 +2689,10 @@ jobs:
           line='  { scope: "Zyra Desktop", directory: path.join(root, "desktop") },'
           assert text.count(line)==1
           updated=text.replace(line,line+'\n  { scope: "Zyra browser extension", directory: path.join(root, "extensions", "zyra-browser-control") },\n  { scope: "Zyra mobile gateway", directory: path.join(root, "mobile", "gateway") },')
-          updated=updated.replace('production JavaScript packages used by the shared runtime and Desktop app,', 'production JavaScript packages used by the shared runtime, Desktop app,"\n    "browser extension and mobile gateway,')
+          updated=updated.replace('production JavaScript packages used by the shared runtime and Desktop app,', 'production JavaScript packages used by the shared runtime, Desktop app, browser extension,",\n    "mobile gateway,')
           p.write_text(updated)
           PY
+          node --check scripts/generate-third-party-licenses.mjs
           npm run licenses:generate
           npm run licenses:check
           grep -q 'Zyra mobile gateway' THIRD_PARTY_LICENSES.txt
