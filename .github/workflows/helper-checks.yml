@@ -9,7 +9,7 @@ on:
         description: Exact reviewed justelson/zyra commit
       suite:
         type: choice
-        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded, shards, isolation, controls, witness, profiles, cold, phase, closing, overlap, fullclose]
+        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded, shards, isolation, controls, witness, profiles, cold, phase, closing, overlap, fullclose, ack]
         required: true
         description: Validation group
 permissions:
@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   check:
-    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded","shards","isolation","controls","witness","profiles","cold","phase","closing","overlap","fullclose"]'), inputs.suite)
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded","shards","isolation","controls","witness","profiles","cold","phase","closing","overlap","fullclose","ack"]'), inputs.suite)
     strategy:
       fail-fast: false
       matrix:
@@ -485,7 +485,7 @@ jobs:
           run_test bun scripts/test-assistant-steering.ts
           run_test bun scripts/test-assistant-steering-history.ts
           run_test bun scripts/test-pi-assistant-lifecycle.ts
-          run_test bun scripts/test-assistant-title-prompts.ts
+          run_test node scripts/test-assistant-request-persistence.mjs --titles
           run_test bun scripts/test-assistant-user-input-restart.ts
           run_test npm run test:assistant-history
           run_test npm run test:assistant-switching
@@ -1067,13 +1067,13 @@ jobs:
           git diff --exit-code
 
   controls:
-    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && (inputs.suite == 'controls' || inputs.suite == 'overlap')
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && (inputs.suite == 'controls' || inputs.suite == 'overlap' || inputs.suite == 'ack')
     name: Compare composer and reply readiness on Windows
     runs-on: windows-2025
     timeout-minutes: 40
     env:
       SHA: ${{ inputs.source_sha }}
-      BASE_SHA: ${{ inputs.suite == 'overlap' && 'a381413d457715cc2bd1176972edf1838a8fadd2' || '00aee63c4f87ea1911b4b57a2fe907f0b2fb6c69' }}
+      BASE_SHA: ${{ inputs.suite == 'ack' && '9530d01366d650663ce6de3ed3249c3b41de86f4' || inputs.suite == 'overlap' && 'a381413d457715cc2bd1176972edf1838a8fadd2' || '00aee63c4f87ea1911b4b57a2fe907f0b2fb6c69' }}
     steps:
       - name: Require two immutable commits
         shell: bash
