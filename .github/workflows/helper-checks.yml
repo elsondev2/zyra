@@ -1197,7 +1197,16 @@ jobs:
           .prlist summary{display:grid;grid-template-columns:12px 34px max-content minmax(0,1fr);gap:8px}.prlist summary .grow{grid-column:3/-1}.prlist summary .pill{grid-row:2;grid-column:3;justify-self:start}.prlist summary .pill:last-child{grid-column:4}.toggle button{padding:5px 10px}select{min-width:0}
           .prlist .pill{font-size:10.5px;padding-inline:5px;min-width:0}
           button:disabled{opacity:.55;cursor:default}
-          td,th{font-size:13px}#dist{min-height:80px}#dist text{font-size:19px}
+          td,th{font-size:13px}#dist{min-height:80px}#dist text{font-size:21px}
+          table.labelled,table.labelled tbody{display:block}
+          table.labelled thead{position:absolute;width:1px;height:1px;clip-path:inset(50%);overflow:hidden}
+          table.labelled tr{display:block;padding:12px 0;border-top:1px solid var(--rule)}
+          table.labelled td{display:block;border:0;padding:3px 0;overflow-wrap:anywhere;white-space:normal}
+          table.labelled td a{white-space:normal}
+          table.labelled td:first-child{font-size:15px;color:var(--ink);font-weight:600;padding-bottom:5px}
+          table.labelled td+td::before{display:block;content:attr(data-label);color:var(--muted);font:12px/1.5 system-ui;text-align:left;margin:3px 0}
+          table.labelled td.num{display:flex;align-items:baseline;justify-content:space-between;gap:9px;white-space:nowrap}
+          table.labelled td.num::before{min-width:0;white-space:normal;margin:0}
           }
           @media(prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}
           @media print{aside,.actions,.toggle,button{display:none}.grid{display:block;padding:0}body{print-color-adjust:exact}.row,.panel,details{break-inside:avoid}section{margin-top:20px}}
@@ -1392,7 +1401,7 @@ jobs:
                   if(mode===2)return '<td class="num">'+num(r.delta[2])+'</td>'
                   const cls= range[1]<0?'good':range[0]>0?'bad':''
                   return '<td class="num '+cls+'">'+num(range[0])+' to '+num(range[1])+'</td>' }
-              return '<tr><td>'+label+'</td>'+j('controls')+j('reply')+'</tr>'
+              return '<tr><td>'+label+'</td>'+j('controls').replace('<td ','<td data-label="Controls" ')+j('reply').replace('<td ','<td data-label="Reply" ')+'</tr>'
             }).join('')
             el('variation').textContent=mode===2?'Worst observed change in ms. Each maximum is one visit.':'95% bootstrap intervals for the '+badges[mode].toLowerCase()+' change, in ms. When the range crosses zero the direction is uncertain.'
             el('checks').textContent=study.quality
@@ -1456,6 +1465,13 @@ jobs:
           })
           document.querySelector('.prlist').addEventListener('toggle',updateExpand,true)
           el('study').value=run
+          for (const table of all('.table table')) {
+            const keys = [...table.querySelectorAll('thead th')].map(h=>h.textContent.trim())
+            if (keys.length<3) continue
+            table.classList.add('labelled')
+            for (const r of table.tBodies[0].rows)
+              for (const [i,cell] of [...r.cells].entries()) cell.dataset.label=keys[i]
+          }
           function jump(){
             const target=document.getElementById(location.hash.slice(1))
             if(target && target.matches('.prlist details')){
@@ -1529,7 +1545,13 @@ jobs:
             change('#scatter','restore_controls')
             verify($('#dist circle title').textContent.startsWith('Dev.124'),'label')
             verify(document.querySelectorAll('#dist circle').length===40,'twenty-launches')
-            verify($('#runRepeat .table').scrollWidth>=$('#runRepeat .table').clientWidth,'table')
+            const slot = $('#runRepeat .table')
+            verify(slot.scrollWidth<=slot.clientWidth+2,'table')
+            if(w<600){
+             verify(getComputedStyle($('#runRepeat tbody tr td:nth-child(3)'),'::before').content.includes('Controls'),'table-labels')
+             const box = $('#uncertainty').closest('.table')
+             verify(box.scrollWidth<=box.clientWidth+2,'uncertainty')
+            }
             if(location.search==='?fields'){show('#settingsPanel')}
             if(location.search==='?repeat'){show('#runRepeat')}
             if(location.search==='?tail'){show('#tail')}
