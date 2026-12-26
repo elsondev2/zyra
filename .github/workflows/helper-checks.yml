@@ -2557,12 +2557,12 @@ jobs:
           git diff --check
           test "$(git diff --name-only HEAD)" = 'desktop/scripts/test-packaged-runtime-contract.ts'
   builddeps:
-    name: Verify Intel Mac and universal packaging (${{ matrix.os }})
+    name: Verify Apple silicon and universal packaging (${{ matrix.os }})
     if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'deps' && inputs.source_sha == '1fe6b1616a474a5b9673ce59bfe3ffa1de0c1d7d'
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15-intel]
+        os: [macos-26]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     permissions:
@@ -2778,7 +2778,7 @@ jobs:
           output="dist/tui/v0.8.5"
           case "$RUNNER_OS" in
             Windows) targets='windows-x64' ;;
-            macOS) targets='macos-x64' ;;
+            macOS) targets='macos-arm64 macos-x64' ;;
             Linux) targets='linux-x64' ;;
             *) exit 1 ;;
           esac
