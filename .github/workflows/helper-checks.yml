@@ -9,7 +9,7 @@ on:
         description: Exact reviewed justelson/zyra commit
       suite:
         type: choice
-        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded, shards, isolation, controls, witness, profiles, cold, phase, closing, overlap, fullclose, ack, layout, handoff, runtimecontract, macwindow]
+        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded, shards, isolation, controls, witness, profiles, cold, phase, closing, overlap, fullclose, ack, layout, handoff, runtimecontract, intelwindow]
         required: true
         description: Validation group
 permissions:
@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   check:
-    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded","shards","isolation","controls","witness","profiles","cold","phase","closing","overlap","fullclose","ack","layout","handoff","runtimecontract","macwindow"]'), inputs.suite)
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded","shards","isolation","controls","witness","profiles","cold","phase","closing","overlap","fullclose","ack","layout","handoff","runtimecontract","intelwindow"]'), inputs.suite)
     strategy:
       fail-fast: false
       matrix:
@@ -2557,13 +2557,13 @@ jobs:
           git diff --check
           test "$(git diff --name-only HEAD)" = 'desktop/scripts/test-packaged-runtime-contract.ts'
 
-  macwindow:
-    name: Capture Zyra 0.8.5 macOS window
-    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'macwindow' && inputs.source_sha == '1fe6b1616a474a5b9673ce59bfe3ffa1de0c1d7d'
+  intelwindow:
+    name: Capture Zyra 0.8.5 on macOS Intel
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'intelwindow' && inputs.source_sha == '1fe6b1616a474a5b9673ce59bfe3ffa1de0c1d7d'
     permissions:
       actions: read
       contents: read
-    runs-on: macos-26
+    runs-on: macos-15-intel
     timeout-minutes: 9
     steps:
       - name: Download verified universal release archive from this repository
