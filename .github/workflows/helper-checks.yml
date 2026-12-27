@@ -9,7 +9,7 @@ on:
         description: Exact reviewed justelson/zyra commit
       suite:
         type: choice
-        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded, shards, isolation, controls, witness, profiles, cold, phase, closing, overlap, fullclose, ack, layout, handoff, runtimecontract, intelwindow]
+        options: [baseline, candidate, core, behavior, full, verify, bench, repeat, syntax, audit, pilot, suite, bounded, shards, isolation, controls, witness, profiles, cold, phase, closing, overlap, fullclose, ack, layout, handoff, runtimecontract, demochat]
         required: true
         description: Validation group
 permissions:
@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   check:
-    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded","shards","isolation","controls","witness","profiles","cold","phase","closing","overlap","fullclose","ack","layout","handoff","runtimecontract","intelwindow"]'), inputs.suite)
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && !contains(fromJSON('["bench","repeat","syntax","audit","pilot","suite","bounded","shards","isolation","controls","witness","profiles","cold","phase","closing","overlap","fullclose","ack","layout","handoff","runtimecontract","demochat"]'), inputs.suite)
     strategy:
       fail-fast: false
       matrix:
@@ -2557,14 +2557,14 @@ jobs:
           git diff --check
           test "$(git diff --name-only HEAD)" = 'desktop/scripts/test-packaged-runtime-contract.ts'
 
-  intelwindow:
+  demochat:
     name: Capture Zyra 0.8.5 on macOS Intel
-    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'intelwindow' && inputs.source_sha == '1fe6b1616a474a5b9673ce59bfe3ffa1de0c1d7d'
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-dec26-perf' && inputs.suite == 'demochat' && inputs.source_sha == '1fe6b1616a474a5b9673ce59bfe3ffa1de0c1d7d'
     permissions:
       actions: read
       contents: read
     runs-on: macos-15-intel
-    timeout-minutes: 9
+    timeout-minutes: 7
     steps:
       - name: Download verified universal release archive from this repository
         env:
@@ -2573,6 +2573,540 @@ jobs:
           set -euo pipefail
           gh api repos/elsondev2/zyra/actions/artifacts/17935455654/zip > native.zip
           echo "65aeba3582a9592a112ce80a475b92b61f9f61aa504dd8730df726f20f5fc4bf  native.zip" | shasum -a 256 -c -
+      - uses: actions/checkout@v4
+        with:
+          repository: justelson/zyra
+          ref: 1fe6b1616a474a5b9673ce59bfe3ffa1de0c1d7d
+          path: trial
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.0'
+      - name: Prepare chat fixtures and matched desktop runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir probe
+          cat > probe/shared.cjs <<'EOT'
+          'use strict'
+          
+          // Test-only values. Keep the expected labels independent of application formatters.
+          function fixture(index) {
+              const sol = index % 2 === 0
+              const [mode, permission] = [
+                  ['auto-review', 'Auto'], ['approval-required', 'Supervised'],
+                  ['edits-only', 'Edits'], ['full-access', 'Full']
+              ][index % 4]
+              const tier = index === 3 || index === 4 ? 'default' : sol ? 'ultrafast' : 'priority'
+              return {
+                  index, long: index % 4 >= 2, id: 'bench-' + index,
+                  title: ['Keyboard shortcuts','Plan a weekend trip','Release notes','Sketchbook ideas','Improve the gallery','A quieter header','Launch checklist','A walk through Lisbon'][index], thread: 'tab-' + index, session: 'page-' + index,
+                  model: sol ? 'openai-codex/gpt-6.2-sol' : 'openai-codex/gpt-6.3-astra',
+                  label: sol ? 'GPT-6.2-Sol' : 'GPT-6.3-Astra',
+                  effort: sol ? 'high' : 'low', effortLabel: sol ? 'High' : 'Light',
+                  mode, permission, tier, speed: tier === 'default' ? '' : sol ? 'Ultra Fast' : 'Fast',
+                  turns: 3, final: ['Use **⌘ K** to open the palette and **Esc** to close it.','Start by the river and keep Sunday free for the market.','The draft is ready for a final pass.','Try a wide shot first, then a close-up of the hands.','Keep the original crops. A little more room between images will help.', 'The title stays on the left. Search and the profile menu share the right side.\n\n```css\n.header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n}\n```','I’d start with the first three checks.\n\n| Check | Status |\n| --- | --- |\n| Desktop layout | Ready |\n| Mobile navigation | Ready |\n| Keyboard shortcuts | Review |\n\nThe keyboard pass is the only one still open.','Start in **Alfama** before the streets get busy.\n\n1. Walk up to the Portas do Sol viewpoint.\n2. Stop for coffee near the cathedral.\n3. Follow the river west to Praça do Comércio.\n\nAllow about **two hours** if you want time to take photos.'][index]
+              }
+          }
+          
+          function assertHosted() {
+              const { GITHUB_ACTIONS, GITHUB_REPOSITORY, GITHUB_REF, RUNNER_OS } = process.env
+              if (GITHUB_ACTIONS !== 'true' || GITHUB_REPOSITORY !== 'elsondev2/zyra' ||
+                  GITHUB_REF !== 'refs/heads/checks/zyra-dec26-perf' || RUNNER_OS !== 'macOS' ||
+                  process.platform !== 'darwin') throw Error('Only for the isolated hosted Windows worker')
+          }
+          module.exports = { fixture, assertHosted }
+          EOT
+          cat > probe/backend.ts <<'EOT'
+          import shared from './shared.cjs'
+          shared.assertHosted()
+          const { serve } = await import('./fixture.ts')
+          await serve(Number(process.argv[2]))
+          EOT
+          cat > probe/fixture.ts <<'EOT'
+          import assert from 'node:assert/strict'
+          import fs from 'node:fs'
+          import { join } from 'node:path'
+          import { pathToFileURL } from 'node:url'
+          import { mock } from 'bun:test'
+          import shared from './shared.cjs'
+          
+          export async function serve(initial: number) {
+              const question=(i:number,n:number)=>n===3?(['Can you remind me of the shortcuts?','What should we do on Sunday?','Is the draft ready?','Which shot first?','What about the crops?','Show me how you would lay that out in CSS.','Can you put the remaining checks in a table?','Can you map out a quiet morning walk? I want to take photos.'][i]):n===2?['Can we make this shorter?','I have the weekend free.','What did we finish?','Keep it simple.','What would you change?','Can we keep the navigation in one row?','What should I check before launch?','I’d rather explore on foot. Where should I stay?'][i]:'Help me plan this.'
+          const earlier=(i:number,n:number)=>n===2?['Absolutely.','Let’s leave room for a long lunch.','The first draft is finished.','Two shots will be enough.','The photos could use a little more space.','Yes. I’d keep the title and the two most useful controls visible.','Check the desktop layout, mobile navigation and keyboard shortcuts first.','Stay near **Baixa**. You can get to the river, the old town and the train station on foot.'][i]:'Let’s work through it together.'
+          const root = process.cwd()
+              const sandbox = process.env.HOME!
+              assert.ok(Number.isInteger(initial) && initial >= 0 && initial < 8)
+              const load = (file: string) => import(pathToFileURL(join(root, file)).href)
+              const main = (name: string) => load('desktop/src/main/assistant/' + name + '.ts')
+              const noop = () => {}
+              globalThis.fetch = async () => { throw Error('Network unavailable in probe') }
+              const fakeElectron = {
+                  app: { getPath: () => sandbox, isReady: () => true, on: noop, once: noop },
+                  BrowserWindow: class { static getAllWindows() { return [] } static fromWebContents() { return null } },
+                  screen: { getAllDisplays: () => [], getPrimaryDisplay: () => ({ bounds: { x: 0, y: 0, width: 1240, height: 820 } }) },
+                  nativeImage: { createFromBuffer: () => ({ isEmpty: () => true }) }, webContents: { fromId: () => null },
+                  safeStorage: { isEncryptionAvailable: () => false }, shell: { openExternal: noop, openPath: async () => '' },
+                  globalShortcut: { register: () => true, unregisterAll: noop }
+              }
+              // The test harness lives outside each source checkout. Resolve the same
+              // concrete module as service.ts, even when Bun cannot resolve bare imports here.
+              const electronFile = Bun.resolveSync('electron', join(root, 'desktop'))
+              mock.module(electronFile, () => fakeElectron)
+              assert.equal((await import(pathToFileURL(electronFile).href)).app, fakeElectron.app)
+              const { AssistantService } = await main('service')
+              const { CanonicalHistoryRefreshTracker } = await main('canonical-history-refresh-policy')
+              const { CanonicalMessagePhaseRecovery } = await main('canonical-message-phase-recovery')
+              const { ZyraAgentServer } = await load('src/agent-server/server.mjs')
+              const { CanonicalChatCatalog } = await load('src/agent-server/catalog.mjs')
+              const { createAssistantLongHistoryFixture } = await load('desktop/scripts/fixtures/assistant-long-history-fixture.ts')
+              const { initializeAssistantPersistenceSchema, readAssistantMetaValue } = await main('persistence-utils')
+              const { replaceAssistantSnapshot, upsertAssistantMeta, persistAssistantEvent } = await main('persistence-write')
+              const { readAssistantHistoryPage, readAssistantThreadDetail } = await main('persistence-history')
+              const { parseAssistantCanonicalHistoryWindow } = await main('canonical-history-window')
+              const { default: initSqlJs } = await load('desktop/node_modules/sql.js/dist/sql-asm.js')
+              const SQL = await initSqlJs()
+              const db = new SQL.Database()
+              initializeAssistantPersistenceSchema(db)
+          
+              // Canonical files contain settings, followed by either an ordinary or a large tool result.
+              // A separate catalog instance reopens the persisted index, as after a server restart.
+              const cases = Array.from({ length: 8 }, (_, i) => shared.fixture(i))
+              const cwd = join(sandbox, 'Studio')
+              const dir = join(cwd, '.zyra', 'sessions')
+              fs.mkdirSync(dir, { recursive: true })
+              const now = Date.now() - 60_000
+              for (const f of cases) {
+                  const rows: any[] = []
+                  const add = (row: any) => rows.push(JSON.stringify({ id: 'item-' + rows.length,
+                      timestamp: new Date(now - 500 + rows.length).toISOString(), ...row }))
+                  add({ type: 'session', id: f.id, cwd, version: 3 })
+                  add({ type: 'custom', customType: 'zyra.chat-config.v1', data: {
+                      model: f.model, thinking: f.effort, runtimeMode: f.mode, codexServiceTier: f.tier
+                  } })
+                  const msg = (role: string, content: any[], meta: object = {}) =>
+                      add({ type: 'message', message: { role, content, timestamp: now - 500 + rows.length, ...meta } })
+                  const model = { provider: 'openai-codex', model: f.model.split('/')[1] }
+                  for (let turn = 1; turn <= f.turns; turn++) {
+                      msg('user', [{ type: 'text', text: question(f.index,turn) }])
+                      const id = 'check-' + turn
+                      msg('assistant', [{ type: 'toolCall', id, name: 'read', arguments: { path: 'fixture.txt' } }],
+                          { ...model, stopReason: 'toolUse' })
+                      msg('toolResult', [{ type: 'text', text: f.long && turn === 2 ? 'x'.repeat(2 * 1024 * 1024) : 'ok' }],
+                          { toolName: 'read', toolCallId: id, isError: false })
+                      msg('assistant', [{ type: 'text', text: turn === f.turns ? f.final : earlier(f.index,turn) }],
+                          { ...model, stopReason: 'stop' })
+                  }
+                  fs.writeFileSync(join(dir, f.id + '.jsonl'), rows.join('\n') + '\n', { flag: 'wx' })
+              }
+              const options = { root, stateDirectory: join(sandbox, 'state'), channel: 'perf' }
+              const catalog = new CanonicalChatCatalog(options)
+              catalog.registerProject(cwd)
+              await catalog.index.listProjects([cwd])
+              await catalog.index.closeModelBackfill()
+              const server = new ZyraAgentServer({ ...options, createWorker() { throw Error('Unexpected worker') } })
+              const base = createAssistantLongHistoryFixture(cases[0].turns, 64)
+              const prototype = base.sessions[0]
+              const original = prototype.threads[0]
+              const windows = new Map()
+              const full = cases.map(f => {
+                  const stored = server.catalog.index.get(f.id)
+                  assert.equal(stored.canonicalChatId, f.id)
+                  const modifiedAt = new Date(stored.modifiedAt).toISOString()
+                  const entryCount = stored.entryCount
+                  assert.ok(Number.isSafeInteger(entryCount) && entryCount > 0)
+                  windows.set(f.thread, { before: null, hasOlder: false, entryCount, modifiedAt })
+                  const tag = (item: any) => ({ ...item, id: f.thread + '-' + item.id, turnId: f.thread + '-' + item.turnId })
+                  const thread = {
+                      ...original, id: f.thread, providerThreadId: f.id, cwd,
+                      model: 'fixture/stale', runtimeMode: 'approval-required', thinking: 'low', state: 'idle',
+                      canonicalHistoryModifiedAt: modifiedAt, canonicalHistoryEntryCount: entryCount,
+                      lastSeenCompletedTurnId: f.thread + '-' + original.lastSeenCompletedTurnId,
+                      createdAt: new Date(now - 3_600_000).toISOString(), updatedAt: new Date(now - 10_000 + f.index * 1000).toISOString(),
+                      messages: original.messages.map((m: any) => {
+                          const n = Number(m.id.split('-').at(-1))
+                          return m.role === 'assistant'
+                              ? { ...tag(m), phase: 'final_answer', text: n === f.turns ? f.final : earlier(f.index,n) }
+                              : { ...tag(m), text: question(f.index,n) }
+                      }),
+                      activities: [], proposedPlans: []
+                  }
+                  return { ...prototype, id: f.session, title: f.title, activeThreadId: thread.id, settled: false,
+                      projectPath: cwd, workingRoot: cwd, createdAt: thread.createdAt, updatedAt: thread.updatedAt,
+                      threadIds: [thread.id], threads: [thread] }
+              })
+              const knownModels = cases.slice(0, 2).map((f, i) => ({ id: f.model, label: f.label, provider: 'openai-codex',
+                  serviceTiers: i ? ['fast'] : ['fast', 'ultrafast'], supportedEfforts: ['low', 'high'], inputModes: ['text'] }))
+              const seed = { ...base, knownModels, snapshotSequence: 8, selectedSessionId: cases[initial].session, sessions: full }
+              replaceAssistantSnapshot(db, seed)
+              for (const [id, w] of windows) upsertAssistantMeta(db, 'canonicalHistoryWindow:' + id, JSON.stringify(w))
+              const sessions = full.map(s => ({ ...s, threads: [{ ...s.threads[0], messages: [], activities: [] }] })).reverse()
+              const state = { snapshot: { ...seed, sessions }, events: [] }
+              const service = Object.create(AssistantService.prototype)
+              const stats = { catalog: [] as number[], detail: [] as number[], reads: 0, selected: 0 }
+              const timed = (list: number[], fn: () => any) => {
+                  const start = performance.now()
+                  const result = fn()
+                  list.push(performance.now() - start)
+                  return result
+              }
+              const send = (o: any) => process.stdout.write(JSON.stringify(o) + '\n')
+              const runtime = {
+                  disconnect: noop, hasSession: () => false,
+                  async getCanonicalChat(session: string, project: string, composerConfiguration: boolean) {
+                      const start = performance.now()
+                      const { chat } = await server.handleRequest({ surface: 'desktop' }, 'catalog.get',
+                          { session, project, allProjects: true, composerConfiguration })
+                      stats.catalog.push(performance.now() - start)
+                      return chat
+                  }
+              }
+              const persistence = {
+                  appendEvent: (event: any, snapshot: any) => persistAssistantEvent(db, event, snapshot),
+                  readHistoryPage: (input: any) => timed(stats.detail, () => readAssistantHistoryPage(db, input)),
+                  readThreadDetail: (id: string) => timed(stats.detail, () => readAssistantThreadDetail(db, id)),
+                  readCanonicalHistoryWindow: (id: string) => {
+                      stats.reads++
+                      return parseAssistantCanonicalHistoryWindow(JSON.parse(readAssistantMetaValue(db, 'canonicalHistoryWindow:' + id)))
+                  }
+              }
+              // Never start a provider, attach to a live runtime, or submit a prompt. Settings must
+              // arrive through catalog.get and the ordered settings event, without worker fallback.
+              Object.assign(service, {
+                  state, runtime, persistence, ensureReady: async () => {}, getSessionRuntimeCwd: () => cwd,
+                  navigationSelectionGeneration: 0, pendingSelectionSyncs: new Map(),
+                  canonicalHistoryRefresh: new CanonicalHistoryRefreshTracker(), canonicalMessagePhaseRecovery: new CanonicalMessagePhaseRecovery(),
+                  canonicalHistoryState: new Map(), canonicalHistoryLoadPromises: new Map(),
+                  pendingBroadcastEvents: [], subscribers: new Set(),
+                  externalEventSubscribers: new Set([(payload: any) => {
+                      for (const event of (payload.events || [payload.event])) send({ event })
+                  }]),
+                  connectSessionRuntime: async () => { await new Promise(() => {}) },
+                  actionDeps: { runtime, getSnapshot: () => state.snapshot, appendEvent: (...args: any[]) => service.appendEvent(...args),
+                      ensureReady: async () => {} }
+              })
+          
+              async function respond({ id, name, args }: { id: number, name: string, args: any[] }) {
+                  if (name === 'stop') {
+                      db.close()
+                      clearTimeout(server.settlementTimer)
+                      server.memoryQueue.dispose()
+                      server.externalTools.dispose()
+                      await server.catalog.index.closeModelBackfill()
+                      process.exit(0)
+                  }
+                  try {
+                      if (name === 'selectSession') stats.selected++
+                      if (!['init', 'stats', 'getHistoryPage', 'getThreadDetailBootstrap', 'selectedConfigurationSequence', 'selectSession'].includes(name)) {
+                          throw Error('Unknown method')
+                      }
+                      const result = name === 'init' ? state.snapshot : name === 'stats' ? stats : await service[name](...args)
+                      send({ id, result })
+                  } catch (error) {
+                      send({ id, error: String(error).slice(0, 200) })
+                  }
+              }
+              send({ ready: true })
+              let text = ''
+              const decoder = new TextDecoder()
+              for await (const chunk of Bun.stdin.stream()) {
+                  text += decoder.decode(chunk, { stream: true })
+                  while (text.includes('\n')) {
+                      const n = text.indexOf('\n')
+                      const raw = text.slice(0, n)
+                      text = text.slice(n + 1)
+                      void respond(JSON.parse(raw))
+                  }
+              }
+          
+          }
+          EOT
+          cat > probe/renderer.cjs <<'EOT'
+          'use strict'
+          const { assertHosted, fixture } = require('./shared.cjs')
+          assertHosted()
+          const { app, BrowserWindow, ipcMain } = require('electron')
+          const { spawn } = require('node:child_process')
+          const { readFileSync, writeFileSync } = require('node:fs')
+          const { join } = require('node:path')
+          const { createInterface } = require('node:readline')
+          const assert = require('node:assert/strict')
+          const observe = require('./observe.cjs')
+          const initial = 7
+          const home = process.env.HOME
+          const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
+          app.commandLine.appendSwitch('disable-component-update')
+          app.commandLine.appendSwitch('disable-background-networking')
+          app.disableHardwareAcceleration()
+          app.setPath('userData', join(home, 'profile'))
+          
+          let closing = false
+          function fail(error) {
+              if (closing) return
+              closing = true
+              console.error('PERF_RENDERER_ERROR', String(error).slice(0, 800))
+              app.exit(1)
+          }
+          setTimeout(() => fail(Error('Isolated run timed out')), 150000).unref()
+          app.whenReady().then(async () => {
+              const bundle = process.env.ZYRA_BUNDLE
+              const preload = join(bundle, 'preload', 'index.cjs')
+              const win = new BrowserWindow({ show: false, width: 1340, height: 860, frame:true, titleBarStyle:'hiddenInset',trafficLightPosition:{x:14,y:10},
+                  webPreferences: { preload, offscreen: false, backgroundThrottling: false, sandbox: true, contextIsolation: true, nodeIntegration: false } })
+              const contents = win.webContents
+              contents.setBackgroundThrottling(false)
+              contents.setZoomFactor(1)
+              contents.on('render-process-gone', (_, d) => fail(Error('Renderer crashed: ' + d.reason)))
+              contents.session.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] },
+                  (_, reply) => reply({ cancel: true }))
+              contents.session.setPermissionRequestHandler((_, __, reply) => reply(false))
+              contents.setWindowOpenHandler(({ url, frameName }) =>
+                  url === 'about:blank' && frameName.startsWith('qa-') ? {
+                      action: 'allow', overrideBrowserWindowOptions: { show: false, focusable: false, width: 1240, height: 820,
+                          webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false } }
+                  } : { action: 'deny' })
+          
+              const child = spawn(process.env.QA_BUN_EXE, [join(__dirname, 'backend.ts'), String(initial)],
+                  { cwd: process.cwd(), windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] })
+              const jobs = new Map()
+              let next = 0
+              child.on('error', fail)
+              child.on('exit', code => { if (!closing) fail(Error('Unexpected bridge exit ' + code)) })
+              app.on('will-quit', () => child.stdin.end())
+              await new Promise(resolve => {
+                  createInterface({ input: child.stdout }).on('line', raw => {
+                      let msg
+                      try { msg = JSON.parse(raw) } catch { return }
+                      if (msg.ready) return resolve()
+                      if (msg.event) { if (!win.isDestroyed()) contents.send('devscope:assistant:event', { event: msg.event }); return }
+                      const job = jobs.get(msg.id)
+                      if (!job) return
+                      jobs.delete(msg.id)
+                      if (msg.error) { job.reject(Error(msg.error)); fail(msg.error) }
+                      else job.resolve(msg.result)
+                  })
+              })
+              const invoke = (name, args = []) => new Promise((resolve, reject) => {
+                  const id = ++next
+                  jobs.set(id, { resolve, reject })
+                  child.stdin.write(JSON.stringify({ id, name, args }) + '\n')
+              })
+              const restored = fixture(initial)
+              const snapshot = await invoke('init')
+              const status = { available: true, connected: true, selectedSessionId: restored.session,
+                  activeThreadId: restored.thread, state: 'idle', reason: null }
+              const prefs = { revision: 1, desktopLegacyMigrationComplete: true,
+                  settings: { appearanceThemeMode: 'dark', appearanceDarkTheme: 'vercel',
+                      appearanceUiFont: 'Inter', appearanceCodeFont: 'JetBrains Mono',
+                      assistantRuntimeMode: 'auto-review', assistantFollowUpPredictionEnabled: false } }
+              const setup = { status: 'completed', accessAllowed: true, showOnboarding: false, blockedReason: null,
+                  detectedSchemaVersion: 1, recovery: null, record: { schemaVersion: 1, flowVersion: 2, revision: 0,
+                      status: 'completed', currentStep: 'review',
+                      completedSteps: ['welcome', 'connect-openai', 'appearance', 'projects', 'review'],
+                      data: { projects: { projectsFolder: home } } } }
+              let currentRead
+              const api = async (channel, args) => {
+                  if (channel === 'devscope:nativeOverlay:prepare') return { success: true, frameName: 'qa-' + args[0].kind }
+                  if (channel.startsWith('devscope:nativeOverlay:')) return { success: true }
+                  if (channel === 'zyra:onboarding:get-state') return { success: true, snapshot: setup }
+                  if (channel.startsWith('zyra:preferences:')) return { success: true, snapshot: prefs }
+                  if (channel === 'window:getRuntimeInfo') return { platform: 'darwin', appName: 'Zyra',
+                      appVersion: '0.8.5', isPackaged: true, channel: 'stable' }
+                  if (channel.startsWith('window:is')) return false
+                  if (channel.startsWith('devscope:assistant:')) {
+                      const method = channel.split(':').at(-1)
+                      if (['getHistoryPage', 'getThreadDetailBootstrap', 'selectedConfigurationSequence'].includes(method)) {
+                          const read = currentRead
+                          const result = await invoke(method, args)
+                          if (read) read[method] ??= Math.round((performance.now() - read.begin) * 10) / 10
+                          return result
+                      }
+                      if (method === 'selectSession') {
+                          const result = await invoke(method, args)
+                          status.selectedSessionId = args[0]
+                          status.activeThreadId = args[0].replace('page-', 'tab-')
+                          return result
+                      }
+                      if (method === 'getSnapshot') return invoke('init')
+                      if (method === 'bootstrap') return { status, snapshot: await invoke('init') }
+                      if (method === 'getStatus') return status
+                      if (method === 'listModels') return { success: true, models: snapshot.knownModels }
+                      if (method === 'listProjects') return { success: true, catalog: { migrationVersion: 0, projects: [], candidates: [] } }
+                      if (method === 'listPromptResources') return { success: true, resources: { skills: [], commands: [], plugins: [] } }
+                      if (method === 'permissionCommands') return []
+                      if (method === 'getFleetSnapshot') return { success: true, snapshot: null }
+                      if (method === 'getSessionTurnUsage') return { success: true, sessionTurnUsage: null }
+                      if (['setThreadView', 'subscribe', 'unsubscribe', 'markThreadRead', 'markThreadSeen', 'updateSessionConfiguration'].includes(method)) return { success: true }
+                      if (/^(prompt|sendMessage|submitMessage|sendTurn)$/i.test(method)) fail(Error('Unexpected submission'))
+                  }
+                  return { success: false, error: 'Unavailable in probe' }
+              }
+              const channels = new Set(readFileSync(preload, 'utf8').match(/\b[\w-]+:[\w:.-]+/ig))
+              for (const name of channels) if (!name.startsWith('ELECTRON_')) ipcMain.handle(name, (_, ...args) => api(name, args))
+          
+          
+              const {execFileSync}=require('node:child_process')
+              const run=expr=>contents.executeJavaScript(expr)
+              await win.loadFile(join(bundle,'renderer','index.html'),{hash:'/assistant'})
+              win.center();win.show();win.focus()
+              const id=String(win.getNativeWindowHandle().length)
+              const cap=async(label)=>{
+                 await wait(1050)
+                 const wid=execFileSync(process.env.LOCATOR,[String(process.pid)],{encoding:'utf8'}).trim()
+                 if(!wid)throw Error('No visible desktop')
+                 execFileSync('/usr/sbin/screencapture',['-x','-o','-l'+wid,join(process.env.CAPTURES,label+'.png')])
+                 console.log('Captured',label,await run('document.body.innerText.slice(0,155)'))
+              }
+              await wait(2300)
+              await cap('01-lisbon')
+              for(const [idx,name] of [[6,'02-launch'],[5,'03-code']]){
+                 const sel='[data-zyra-part="sidebar.chatRow.title"][aria-label="'+fixture(idx).title+'"]'
+                 await run('document.querySelector('+JSON.stringify(sel)+')?.closest(\'[data-zyra-part="sidebar.chatRow"]\')?.click()')
+                 await cap(name)
+              }
+              win.setSize(980,760);win.center()
+              await cap('04-narrow')
+              win.setSize(1340,860);win.center()
+              await run("document.querySelector('.assistant-composer-footer-access-control')?.click()")
+              await cap('05-permissions')
+              contents.sendInputEvent({type:'keyDown',keyCode:'Escape'});contents.sendInputEvent({type:'keyUp',keyCode:'Escape'})
+              for(const [page,name] of [['app/appearance','06-appearance'],['assistant/display','07-display'],['assistant/voice','08-voice'],['app/general','09-general'],['beta','10-beta'],['about','11-about']]){
+                  await run('location.hash='+JSON.stringify('/settings/'+page))
+                  await cap(name)
+              }
+              closing=true;app.exit(0)
+          }).catch(fail)
+          
+          EOT
+          cat > probe/observe.cjs <<'EOT'
+          'use strict'
+          
+          // Runs inside the compiled renderer. No test-only UI or synthetic completion signal.
+          // Clocks start at renderer navigation or immediately before the actual sidebar click.
+          module.exports = function observe(want, group) {
+              const isRestore = group === 'restore'
+              const title = '[data-zyra-part="sidebar.chatRow.title"][aria-label="' + want.title + '"]'
+              const routeRow = () => document.querySelector(title)?.closest('[data-zyra-part="sidebar.chatRow"]')
+              const row = routeRow()
+              if (!isRestore) {
+                  if (!row) throw Error('Missing target row ' + want.index)
+                  row.scrollIntoView({ behavior: 'instant', block: 'nearest' })
+              }
+              const seen = element => {
+                  if (!element?.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false
+                  const box = element.getBoundingClientRect()
+                  return box.width > 0 && box.height > 0 && box.right > 0 && box.bottom > 0 && box.left < innerWidth && box.top < innerHeight
+              }
+              const finalSelector = '[data-assistant-timeline-row-id="' + want.thread + '-fixture-assistant-' + want.turns + '"]'
+              const result = { group, idx: want.index, large: want.long, frames: 0, incorrect: 0, hidden: 0, lost: 0 }
+              const origin = isRestore ? 0 : performance.now()
+              if (!isRestore) row.click()
+              return new Promise((resolve, reject) => {
+                  let stable = 0
+                  const read = () => {
+                      try {
+                          const active = routeRow()
+                          const selected = active?.dataset.zyraState?.split(' ').includes('selected') || active?.getAttribute('aria-current') === 'page'
+                          const pill = document.querySelector('.assistant-composer-footer-model-summary')
+                          const b = document.querySelector('.assistant-composer-footer-access-control')
+                          const word = b?.querySelector('.assistant-composer-footer-access-label')
+                          const model = pill?.querySelector('.assistant-composer-footer-model-label')
+                          const speed = pill?.querySelector('[data-model-speed]')
+                          const effort = pill?.querySelector('.font-semibold')
+                          const final = document.querySelector(finalSelector)
+                          const container = final?.closest('.assistant-chat-scrollbar')
+                          const bounds = final?.getBoundingClientRect()
+                          const region = container?.getBoundingClientRect()
+                          const finalVisible = seen(container) && seen(final) && final.innerText.includes(want.final)
+                              && bounds.top >= region.top - 1 && bounds.bottom <= Math.min(region.bottom + 1, b?.getBoundingClientRect().top ?? innerHeight)
+                          const visible = seen(pill) && seen(b)
+                          const ok = {
+                              model: seen(model) && model.innerText.trim() === want.label,
+                              effort: seen(effort) && effort.innerText.trim() === want.effortLabel,
+                              speed: seen(model) && (want.speed ? seen(speed) && speed.dataset.modelSpeed === want.speed : !speed),
+                              permission: seen(word) && word.innerText.trim() === want.permission
+                          }
+                          const ready = selected && visible && Object.values(ok).every(Boolean)
+                              && !document.querySelector('[aria-label="Loading chat settings"]')
+                          const t = Math.round((performance.now() - origin) * 10) / 10
+                          result.frames++
+                          if (document.hidden) result.wasHidden = true
+                          result.firstSample ??= t
+                          if (isRestore) {
+                              const opening = document.querySelector('[aria-label="Opening Zyra"]')
+                              if (seen(opening)) result.hadOpening = true
+                              else if (result.hadOpening) result.opened ??= t
+                              if (seen(document.querySelector('textarea'))) result.textarea ??= t
+                              if (seen(document.querySelector('[aria-label="Loading chat settings"]'))) result.settingsPlaceholder ??= t
+                          }
+                          if (selected) {
+                              result.route ??= t
+                              if (seen(document.querySelector('[aria-label="Loading chat settings"]'))) {
+                                  result.placeholderSamples = (result.placeholderSamples || 0) + 1
+                                  result.firstPlaceholder ??= t
+                                  result.lastPlaceholder = t
+                              }
+                              if (seen(document.querySelector('textarea'))) result.selectedInput ??= t
+                              if (!visible && ((seen(model) && !ok.model) || (seen(effort) && !ok.effort) ||
+                                      (seen(speed) && !ok.speed) || (seen(word) && !ok.permission))) {
+                                  result.partialWrong = (result.partialWrong || 0) + 1
+                              }
+                              for (const [name, valid] of Object.entries(ok)) if (valid) result[name] ??= t
+                              if (!visible) result.hidden++
+                              if (visible && !Object.values(ok).every(Boolean)) result.incorrect++
+                              if (ready) result.firstControls ??= t
+                              if (finalVisible) result.firstReply ??= t
+                          }
+                          if (ready) result.controls ??= t
+                          else {
+                              if (result.controls != null) result.lost++
+                              delete result.controls
+                          }
+                          if (selected && finalVisible) result.reply ??= t
+                          else delete result.reply
+                          if (ready && finalVisible) {
+                              result.together ??= t
+                              if (++stable === 6) result.stable ??= t
+                              if (stable >= 6 && t - result.together >= 650) {
+                                  result.observedThrough = t
+                                  result.heldMs = Math.round(t - result.together)
+                                  if (isRestore) {
+                                      const nav = performance.getEntriesByType('navigation')[0]
+                                      result.dom = Math.round(nav.domContentLoadedEventEnd)
+                                      result.loaded = Math.round(nav.loadEventEnd)
+                                      result.paint = performance.getEntriesByName('first-contentful-paint')[0]?.startTime
+                                      result.resources = performance.getEntriesByType('resource').filter(v => v.initiatorType === 'script').length
+                                  }
+                                  return resolve(result)
+                              }
+                          } else {
+                              stable = 0
+                              delete result.together
+                          }
+                          if (t > 14000) {
+                              // Only fixture labels and row identifiers for failure diagnosis.
+                              const diag = { ...result, selected, ok, visible, modelNow: model?.innerText,
+                                  speedNow: speed?.dataset.modelSpeed, permissionNow: word?.innerText, effortNow: effort?.innerText,
+                                  finalFound: !!final, finalVisible, view: [bounds?.top, bounds?.bottom, region?.top, region?.bottom],
+                                  lastIds: [...document.querySelectorAll('[data-assistant-timeline-row-id]')].slice(-4).map(e => e.dataset.assistantTimelineRowId) }
+                              return resolve({ failed: true, diag })
+                          }
+                          requestAnimationFrame(read)
+                      } catch (error) { reject(error) }
+                  }
+                  requestAnimationFrame(read)
+              })
+          }
+          EOT
+          node --check probe/renderer.cjs
+          cd trial
+          npm ci --ignore-scripts --no-audit --no-fund --prefer-offline &
+          rootpid=$!
+          npm --prefix desktop ci --no-audit --no-fund --prefer-offline
+          wait "$rootpid"
       - name: Check asset and open the real Zyra desktop window
         shell: bash
         run: |
@@ -2604,24 +3138,17 @@ jobs:
           }
           SWIFT
           swiftc window.swift -o locate
-          "$APP/Contents/MacOS/$EXE" --no-first-run > "$RUNNER_TEMP/zyra-boot.log" 2>&1 &
-          pid=$!
-          for i in 1 2 3 4; do
-            sleep 5
-            if ! kill -0 "$pid" 2>/dev/null; then echo "App closed"; break; fi
-            id="$(./locate "$pid")"
-            if [[ "$id" =~ ^[0-9]+$ ]]; then
-              /usr/sbin/screencapture -x -o -l"$id" "captures/zyra-window-$i.png" || true
-            fi
-            /usr/sbin/screencapture -x -m "captures/zyra-display-$i.png" || true
-          done
-          find captures -name '*.png' -exec sips -g pixelWidth -g pixelHeight {} \;
-          test "$(find captures -name 'zyra-window-*.png' -o -name 'zyra-display-*.png' | wc -l)" -gt 0
+          export ZYRA_BUNDLE="$APP/Contents/Resources/app.asar/out" LOCATOR="$PWD/locate" CAPTURES="$PWD/captures" QA_BUN_EXE="$(command -v bun)"
+          cd trial
+          mkdir -p "$RUNNER_TEMP/demo/profile"
+          ELECTRON="$(node -p "require('./desktop/node_modules/electron')")"
+          HOME="$RUNNER_TEMP/demo" "$ELECTRON" "$PWD/../probe/renderer.cjs" 7
+          test -f "$CAPTURES/01-lisbon.png"
       - name: Retain the Mac capture for one day
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: zyra-window-085
+          name: zyra-mac-chat
           path: captures/*.png
           if-no-files-found: error
           retention-days: 1
