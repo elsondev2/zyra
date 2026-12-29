@@ -94,9 +94,9 @@ export function AssistantBrowserPopupWindow() {
     useEffect(() => {
         const handleShortcut = (event: KeyboardEvent) => {
             if (event.defaultPrevented || isShortcutRecording() || isProtectedShortcutTarget(event)) return
-            if (event.key === 'Escape' && state.fullscreen) {
+            if (event.key === 'Escape' && state.fullscreen && !event.isComposing) {
                 event.preventDefault()
-                command({ type: 'toggle-fullscreen' })
+                if (!event.repeat) command({ type: 'shortcut', action: { type: 'exit-fullscreen' } })
                 return
             }
             const action = resolveBrowserShortcut(keyboardInput(event), popupShortcutPlatform())
