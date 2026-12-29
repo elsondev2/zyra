@@ -1,79 +1,1133 @@
-name: Helper quick checks
-run-name: Quick checks ${{ inputs.source_sha }}
+name: Zyra 0.8.6 review
+run-name: Review 0.8.6 ${{ inputs.source_sha }} ${{ inputs.suite }}
 on:
   workflow_dispatch:
     inputs:
-      source_repository:
-        description: Public source repository
-        required: true
-        default: justelson/zyra
-        type: string
       source_sha:
-        description: Exact source commit
+        description: Exact source snapshot in this repository
+        type: string
         required: true
-        type: string
-      source_pr:
-        description: Original PR number for superseded quick-check cancellation
-        type: string
-      desktop_checks:
-        description: Include Desktop dependencies, typecheck and leaf contracts
-        type: boolean
-        default: true
+      suite:
+        description: Suite
+        type: choice
+        required: true
+        default: all
+        options: [all, linux, windows, macos, android, deb, launchers, macwindow, winrelease, bundle, debwindows]
 permissions:
   contents: read
-concurrency:
-  group: quick-${{ inputs.source_repository }}-${{ inputs.source_pr || 'manual' }}
-  cancel-in-progress: true
+env:
+  SHA: ${{ inputs.source_sha }}
+  NODE_OPTIONS: --max-old-space-size=6144
 jobs:
-  quick:
+  debwindows:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-086-dec29' && inputs.suite == 'debwindows'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    env:
-      SOURCE_REPOSITORY: ${{ inputs.source_repository }}
-      SOURCE_SHA: ${{ inputs.source_sha }}
+    name: Launch four installed Linux desktop entries in an isolated display
+    permissions:
+      actions: read
+      contents: read
+    timeout-minutes: 12
     steps:
-      - name: Validate source request
+      - name: Verify the native Linux workflow
         env:
-          ALLOWED_SOURCE: ${{ vars.ZYRA_SOURCE_REPOSITORY || 'justelson/zyra' }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          test "$SOURCE_REPOSITORY" = "$ALLOWED_SOURCE"
-          test "$GITHUB_REPOSITORY" != "$ALLOWED_SOURCE"
-          [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
-      - name: Check out exact source
+          set -eu
+          test "$SHA" = "db2cf5c6df9d4711ef386868180f411e03c52e8c"
+          gh api repos/elsondev2/zyra/actions/runs/52433713716 | jq -e --arg sha "$SHA" '.head_sha==$sha and .event=="workflow_dispatch" and .head_branch=="master" and .path==".github/workflows/desktop-release.yml"'
+          gh api repos/elsondev2/zyra/actions/runs/52433713716/jobs | jq -e --arg sha "$SHA" 'any(.jobs[]; .name=="Build linux" and .head_sha==$sha and .conclusion=="success")'
+      - uses: actions/download-artifact@v4
+        with:
+          name: zyra-desktop-assets-linux
+          github-token: ${{ github.token }}
+          run-id: '52433713716'
+          path: ${{ runner.temp }}/dist
+      - name: Check hash and package then launch each installed app entry
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = 'github-hosted'
+          cd "$RUNNER_TEMP"
+          mkdir -p evidence
+          deb=dist/Zyra-Desktop-0.8.6-Linux-x64.deb
+          echo "aa0f9063e92ee911341c0f227c876e69e29456de9613c6feebee9c04d133edc2  $deb" | sha256sum -c -
+          sha256sum "$deb" > evidence/package.sha256.txt
+          test "$(dpkg-deb -f "$deb" Version)" = '0.8.6'
+          test ! -e /opt/Zyra
+          test ! -e "$HOME/.config/Zyra"
+          sudo apt-get -o Acquire::Retries=2 -qq update
+          sudo apt-get -o Acquire::Retries=2 -y -qq install --no-install-recommends "./$deb" xdotool x11-utils imagemagick xvfb xauth dbus-x11
+          for binary in gio xprop xdotool identify import xvfb-run; do command -v "$binary"; done
+          test -x /opt/Zyra/zyra-desktop
+          python3 - <<'PY'
+          import pathlib, json, datetime
+          root=pathlib.Path.home()/'.config'/'Zyra'
+          assert not root.exists()
+          setup=root/'setup'
+          setup.mkdir(parents=True)
+          projects=pathlib.Path.cwd()/'projects'
+          projects.mkdir()
+          for folder,marker in [('Studio','Cargo.toml'),('Kitchen','pyproject.toml'),('Atlas','package.json')]:
+              dest=projects/folder
+              dest.mkdir()
+              (dest/marker).write_text('{}' if marker=='package.json' else '[project]')
+          now=datetime.datetime.now(datetime.timezone.utc).isoformat()
+          state=dict(schemaVersion=1,flowVersion=2,revision=1,status='completed',currentStep='review',completedSteps=['welcome','connect-openai','appearance','projects','review'],reviewActive=False,startedAt=now,updatedAt=now,completedAt=now,
+            data=dict(auth=dict(method='api-key',verifiedAt=now,label='Offline UI fixture'),appearance=dict(appearanceThemeMode='dark',appearanceLightTheme='light',appearanceDarkTheme='vercel',appearanceUiFont='Inter',appearanceCodeFont='monospace',accessibilityReduceMotion=False),projects=dict(projectsFolder=str(projects))))
+          (setup/'onboarding.json').write_text(json.dumps(state))
+          prefs=dict(schemaVersion=1,revision=1,shared=dict(projectsFolder=str(projects),appearanceThemeMode='dark',appearanceDarkTheme='vercel'),surfaces=dict(desktop={},browser={}),migrations=dict(desktopLegacyV4CompletedAt=now),updatedAt=now)
+          (setup/'device-preferences.json').write_text(json.dumps(prefs))
+          PY
+          cat > check.sh <<'CHECK'
+          set -euo pipefail
+          export ZYRA_ANALYTICS_USE_RELEASE_CONFIG=0 ZYRA_OFFLINE=1 DO_NOT_TRACK=1
+          titles=('Zyra Browser' 'Zyra Terminal' 'Zyra File Explorer' 'Zyra DevScope')
+          kinds=(browser terminal files devscope)
+          for index in 0 1 2 3; do
+            kind=${kinds[$index]}
+            entry="/usr/share/applications/zyra-$kind.desktop"
+            grep -Fx "Exec=/opt/Zyra/zyra-desktop --zyra-accessory=$kind" "$entry"
+            gio launch "$entry" > "$kind.log" 2>&1
+            id="$(timeout 45 xdotool search --sync --onlyvisible --limit 1 --name "^${titles[$index]}")" || {
+              grep -iE '(sandbox|error while loading|cannot open display|symbol lookup|fatal|permission denied)' "$kind.log" | grep -viE 'token|auth|cookie' | cut -c1-180 | tail -n 6 || true
+              exit 1
+            }
+            sleep 5
+            xdotool getwindowname "$id" | tee "evidence/$kind.txt"
+            if test "$kind" = browser; then grep -F 'Choose a profile' "evidence/$kind.txt"; fi
+            xprop -id "$id" WM_CLASS _NET_WM_PID | tee -a "evidence/$kind.txt"
+            import -window "$id" "evidence/$kind.png"
+            identify "evidence/$kind.png"
+          done
+          test "$(xdotool search --onlyvisible --name '^Zyra' | wc -l)" -eq 4
+          echo 'All four installed entry points opened, without a fifth Zyra window'
+          CHECK
+          xvfb-run -a -s '-screen 0 1536x924x24' dbus-run-session -- bash check.sh
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: zyra-086-Linux-render-checks
+          path: ${{ runner.temp }}/evidence
+          retention-days: 3
+          if-no-files-found: warn
+  bundle:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-086-dec29' && inputs.suite == 'bundle'
+    runs-on: ubuntu-24.04
+    name: Independently read the complete ZIP and all 15 release files
+    permissions:
+      actions: read
+      contents: read
+    timeout-minutes: 13
+    steps:
+      - name: Validate the release artifact and calculate each part for transfer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          test "$RUNNER_ENVIRONMENT" = 'github-hosted'
+          test "$SHA" = "db2cf5c6df9d4711ef386868180f411e03c52e8c"
+          base=repos/elsondev2/zyra/actions/runs/52433713716
+          gh api "$base" | jq -e --arg sha "$SHA" '.head_sha==$sha and .event=="workflow_dispatch" and .head_branch=="master" and .path==".github/workflows/desktop-release.yml"'
+          gh api "$base/jobs?per_page=100" | jq -e --arg sha "$SHA" 'any(.jobs[]; .name=="Assemble and verify release assets" and .head_sha==$sha and .conclusion=="success")'
+          gh api "$base/artifacts?per_page=100" | jq -e --arg sha "$SHA" '[.artifacts[] | select(.workflow_run.head_sha==$sha and (.expired|not) and .name=="zyra-desktop-0.8.6-all-platforms") | {id,name,size_in_bytes,digest}]|if length==1 then .[0] else error("Ambiguous artifact") end' > identity.json
+          a="$(jq -er '.id' identity.json)"
+          test "$a" -gt 0
+          gh api "repos/elsondev2/zyra/actions/artifacts/$a/zip" > archive.zip
+          python3 - <<'PY'
+          import pathlib, os, json, hashlib, base64, re, zipfile
+          info=json.loads(pathlib.Path('identity.json').read_bytes())
+          z=pathlib.Path('archive.zip')
+          assert z.stat().st_size==info['size_in_bytes']
+          with z.open('rb') as f:
+              assert info['digest']=='sha256:'+hashlib.file_digest(f,'sha256').hexdigest()
+          files={}
+          sums=''
+          with zipfile.ZipFile(z) as f:
+              assert len(f.filelist)==15 and sum(a.file_size for a in f.filelist)<10*2**30
+              for a in f.filelist:
+                  name=a.filename
+                  assert 0<a.file_size<2**31 and name not in files and re.fullmatch(r'[a-zA-Z0-9._-]+',name)
+                  h=hashlib.sha256()
+                  updater=hashlib.sha512()
+                  blocks=[]
+                  size=0
+                  with f.open(a) as stream:
+                      while buf:=stream.read(2**20):
+                          size+=len(buf)
+                          h.update(buf)
+                          updater.update(buf)
+                          blocks.append(hashlib.sha256(buf).hexdigest())
+                          if name=='SHA256SUMS':
+                              assert size<2**20
+                              sums+=buf.decode()
+                  assert a.file_size==size
+                  files[name]=dict(name=name,size=size,digest='sha256:'+h.hexdigest(),sha512=base64.b64encode(updater.digest()).decode(),blocks=blocks)
+                  print(h.hexdigest(),size,name,flush=True)
+          observed=set()
+          for line in sums.strip().splitlines():
+              digest,name=re.fullmatch(r'([0-9a-f]{64})\s+\*?([A-Za-z0-9._-]+)',line).groups()
+              assert name not in observed and files[name]['digest']=='sha256:'+digest
+              observed.add(name)
+          assert observed==set(files)-{'SHA256SUMS'}
+          result=dict(artifact=info,source=os.environ['SHA'],review=os.environ['GITHUB_SHA'],job=os.environ['GITHUB_RUN_ID'],run='52433713716',files=files)
+          pathlib.Path('verification.json').write_text(json.dumps(result))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zyra-086-cloud-digests
+          path: ${{ runner.temp }}/verification.json
+          retention-days: 3
+          if-no-files-found: error
+  linux:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-086-dec29' && (inputs.suite == 'all' || inputs.suite == 'linux')
+    runs-on: ubuntu-24.04
+    name: Repository and types
+    timeout-minutes: 55
+    steps:
+      - name: Validate source identity
+        shell: bash
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - name: Check out isolated review source
         uses: actions/checkout@v4
         with:
-          repository: ${{ inputs.source_repository }}
+          repository: elsondev2/zyra
           ref: ${{ inputs.source_sha }}
-          fetch-depth: 2
           persist-credentials: false
-      - name: Verify checkout identity
-        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          fetch-depth: 2
+      - name: Verify checked out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SHA"
       - uses: actions/setup-node@v4
         with:
           node-version: '22.22.0'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.9
-      - name: Install core test dependencies
-        run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Install Desktop test dependencies
-        if: inputs.desktop_checks
-        run: npm --prefix desktop ci --no-audit --no-fund
-      - name: Quick core regression checks
-        run: npm run check:quick
-      - name: Desktop type contracts
-        if: inputs.desktop_checks
-        run: npm --prefix desktop run typecheck
-      - name: Available Desktop leaf contracts
-        if: inputs.desktop_checks
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-dotnet@v4
+        if: runner.os == 'Windows'
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install isolated root dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
+      - name: Install isolated Desktop dependencies
+        run: npm --prefix desktop ci --no-audit --no-fund --prefer-offline
+      - name: Prepare Linux Electron sandbox helper and virtual display
+        shell: bash
         run: |
-          for target in test-preview-identity.ts test-assistant-agent-conversations.ts test-assistant-live-end-alignment.ts; do
-            if test -f "desktop/scripts/$target"; then bun "desktop/scripts/$target"; else echo "Source revision has no $target target"; fi
+          test -f desktop/node_modules/electron/dist/chrome-sandbox
+          sudo chown root:root desktop/node_modules/electron/dist/chrome-sandbox
+          sudo chmod 4755 desktop/node_modules/electron/dist/chrome-sandbox
+          command -v xvfb-run >/dev/null 2>&1 || { echo 'xvfb-run is required on the Ubuntu release runner' >&2; exit 1; }
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y gnome-keyring libsecret-1-0 libglib2.0-bin
+          command -v dbus-run-session
+      - name: Check privacy, version and licenses
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          git diff --check HEAD^ HEAD
+          npm run privacy-check
+          npm run licenses:check
+          node bin/zyra.mjs --version
+          node desktop/scripts/release/preflight.mjs --mode=contract --expected-version=0.8.6
+          npm --prefix desktop run test:release-infra
+      - name: Check TypeScript for Desktop
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          npm --prefix desktop run typecheck
+      - name: Check TypeScript for browser runtime
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          npm --prefix desktop run typecheck:browser-runtime
+      - name: Run repository release checks
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          dbus-run-session -- xvfb-run -a --server-args="-screen 0 1920x1080x24" bash desktop/scripts/release/linux-native-test-session.sh npm run check
+  windows:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-086-dec29' && (inputs.suite == 'all' || inputs.suite == 'windows')
+    runs-on: windows-2025
+    name: Windows UI and contracts
+    timeout-minutes: 55
+    steps:
+      - name: Validate source identity
+        shell: bash
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - name: Check out isolated review source
+        uses: actions/checkout@v4
+        with:
+          repository: elsondev2/zyra
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify checked out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.0'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-dotnet@v4
+        if: runner.os == 'Windows'
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install isolated root dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
+      - name: Install isolated Desktop dependencies
+        run: npm --prefix desktop ci --no-audit --no-fund --prefer-offline
+      - name: Check profiles, handoff, focus and native fullscreen
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cd desktop
+          bun run test:accessories
+          bun run test:shortcut-focus
+          bun scripts/test-browser-window-open-and-shortcuts.ts
+          node scripts/test-browser-fullscreen.mjs
+      - name: Check settings and search
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cd desktop
+          bun run test:settings
+      - name: Test opt-in, single-source transcripts and recovery
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cd desktop
+          bun run test:assistant-voice-transcription
+          bun run test:voice-continuity
+          bun run test:voice-history-storage
+          bun scripts/test-mobile-voice-access.ts
+      - name: Test chat startup, composer and terminals
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cd desktop
+          bun run test:timeline-working-startup
+          bun run test:assistant-inspector-workspaces
+          bun run test:assistant-terminal-input
+          bun run test:browser-composer-popover
+          bun run test:assistant-composer-command-menu
+          bun scripts/test-model-catalog-refresh-flow.ts
+      - name: Test usage and interface tools
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cd desktop
+          bun run test:usage
+          bun run test:agent-app
+          bun run test:agent-ui-edits
+      - name: Validate desktop readiness and branding
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check Pillow==11.3.0
+          cd desktop
+          npm run test:branding
+          bun run test:release-readiness
+      - name: Check Windows runtime, packaging and native smoke tests
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cd desktop
+          npm run release:prepare -- --platform=windows
+          npm run runtime:validate
+          npm run test:packaged-runtime
+          npm run test:native-abi
+          npm run smoke:protected-media
+      - name: Check rendered screens
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/evidence"
+          export ZYRA_SURFACE_EVIDENCE="$RUNNER_TEMP/evidence/surfaces"
+          export ZYRA_MENU_EVIDENCE="$RUNNER_TEMP/evidence/menu"
+          cd desktop
+          node scripts/test-accessory-surfaces.mjs
+          node scripts/test-app-menu-runtime.mjs --screenshots
+          node scripts/test-sidebar-hover-edge.mjs
+          node scripts/test-sidebar-hover-edge.mjs --reduced-motion
+          node scripts/test-sidebar-hover-edge.mjs --priority-pins --screenshots="$RUNNER_TEMP/evidence/rows"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: zyra-086-${{ runner.os }}-render-checks
+          path: ${{ runner.temp }}/evidence
+          retention-days: 3
+          if-no-files-found: error
+  behavior:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-086-dec29' && (inputs.suite == 'all' || inputs.suite == 'windows')
+    runs-on: windows-2025
+    name: Verify Preview ${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [checks-1, checks-2, checks-3, checks-4]
+    timeout-minutes: 55
+    steps:
+      - name: Validate source identity
+        shell: bash
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - name: Check out isolated review source
+        uses: actions/checkout@v4
+        with:
+          repository: elsondev2/zyra
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify checked out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.0'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-dotnet@v4
+        if: runner.os == 'Windows'
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install isolated root dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
+      - name: Install isolated Desktop dependencies
+        run: npm --prefix desktop ci --no-audit --no-fund --prefer-offline
+      - name: Run only this Preview suite
+        shell: bash
+        env:
+          ZYRA_PREVIEW_BEHAVIOR_SHARD: ${{ matrix.shard }}
+        run: npm --prefix desktop run test:dev-preview-behavior
+  macos:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-086-dec29' && (inputs.suite == 'all' || inputs.suite == 'macos')
+    runs-on: macos-26-intel
+    name: macOS menu and surfaces
+    timeout-minutes: 55
+    steps:
+      - name: Validate source identity
+        shell: bash
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - name: Check out isolated review source
+        uses: actions/checkout@v4
+        with:
+          repository: elsondev2/zyra
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify checked out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.0'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-dotnet@v4
+        if: runner.os == 'Windows'
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install isolated root dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
+      - name: Install isolated Desktop dependencies
+        run: npm --prefix desktop ci --no-audit --no-fund --prefer-offline
+      - name: Test menu placement with the candidate title bar
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/evidence"
+          export ZYRA_MENU_EVIDENCE="$RUNNER_TEMP/evidence/menu"
+          cd desktop
+          node scripts/test-app-menu-runtime.mjs --screenshots
+          bun scripts/test-platform-window-chrome.ts
+      - name: Test smooth docking and reduced motion on Mac
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cd desktop
+          node scripts/test-sidebar-hover-edge.mjs
+          node scripts/test-sidebar-hover-edge.mjs --reduced-motion
+          node scripts/test-sidebar-hover-edge.mjs --priority-pins --screenshots="$RUNNER_TEMP/evidence/rows"
+      - name: Exercise native Mac window and theme operations
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cd desktop
+          node scripts/test-accessory-browser-native.mjs
+          bun run test:agent-ui-edits
+      - name: Replay exact source including the original timing checks
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          export ZYRA_SURFACE_EVIDENCE="$RUNNER_TEMP/evidence/surfaces"
+          cd desktop
+          git diff --exit-code
+          bun run test:accessories
+          git diff --exit-code
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: zyra-086-${{ runner.os }}-render-checks
+          path: ${{ runner.temp }}/evidence
+          retention-days: 3
+          if-no-files-found: error
+  macwindow:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-086-dec29' && inputs.suite == 'macwindow'
+    runs-on: macos-26-intel
+    name: Check the packaged Zyra title bar with macOS windows
+    permissions:
+      actions: read
+      contents: read
+    timeout-minutes: 14
+    steps:
+      - name: Verify the native workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh api repos/elsondev2/zyra/actions/runs/52433713716 | jq -e --arg sha "$SHA" '.head_sha==$sha and .event=="workflow_dispatch" and .head_branch=="master" and .path==".github/workflows/desktop-release.yml"'
+          gh api repos/elsondev2/zyra/actions/runs/52433713716/jobs | jq -e --arg sha "$SHA" 'any(.jobs[]; .name=="Build macos" and .head_sha==$sha and .conclusion=="success")'
+      - uses: actions/download-artifact@v4
+        with:
+          name: zyra-desktop-assets-macos
+          github-token: ${{ github.token }}
+          run-id: '52433713716'
+          path: ${{ runner.temp }}/dist
+      - name: Launch the exact universal package with offline, isolated first-run data
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = 'github-hosted'
+          sw_vers
+          uname -m
+          cd "$RUNNER_TEMP"
+          mkdir -p evidence
+          ZIP=dist/Zyra-Desktop-0.8.6-macOS-universal.zip
+          shasum -a 256 "$ZIP" | tee evidence/package.sha256.txt
+          ditto -x -k "$ZIP" app
+          APP="$RUNNER_TEMP/app/Zyra.app"
+          PLIST="$APP/Contents/Info.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")" = "0.8.6"
+          EXE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PLIST")"
+          lipo -archs "$APP/Contents/MacOS/$EXE"
+          lipo "$APP/Contents/MacOS/$EXE" -verify_arch arm64 x86_64
+          for kind in browser terminal files devscope; do test -s "$APP/Contents/Resources/accessories/$kind.png"; done
+          python3 - <<'PY'
+          import pathlib, json, datetime
+          root=pathlib.Path.home()/'Library'/'Application Support'/'Zyra'
+          assert not root.exists()
+          setup=root/'setup'
+          setup.mkdir(parents=True)
+          projects=pathlib.Path.cwd()/'empty-projects'
+          projects.mkdir()
+          now=datetime.datetime.now(datetime.timezone.utc).isoformat()
+          state=dict(schemaVersion=1,flowVersion=2,revision=1,status='completed',currentStep='review',completedSteps=['welcome','connect-openai','appearance','projects','review'],reviewActive=False,startedAt=now,updatedAt=now,completedAt=now,
+            data=dict(auth=dict(method='api-key',verifiedAt=now,label='Offline UI fixture'),appearance=dict(appearanceThemeMode='dark',appearanceLightTheme='light',appearanceDarkTheme='vercel',appearanceUiFont='Inter',appearanceCodeFont='Menlo',accessibilityReduceMotion=False),projects=dict(projectsFolder=str(projects))))
+          (setup/'onboarding.json').write_text(json.dumps(state))
+          PY
+          cat > window.swift <<'SWIFT'
+          import Cocoa
+          import CoreGraphics
+          let p = Int32(CommandLine.arguments[1])!
+          guard CGPreflightScreenCaptureAccess() else { exit(2) }
+          if let app = NSRunningApplication(processIdentifier: p) { app.activate(options: []) }
+          Thread.sleep(forTimeInterval: 0.6)
+          let all = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements], kCGNullWindowID)! as! [[String:Any]]
+          for w in all where (w["kCGWindowOwnerPID"] as? NSNumber)?.int32Value == p {
+              guard let fields=w["kCGWindowBounds"] as? [String:Any], let width=fields["Width"] as? Int, let height=fields["Height"] as? Int else {continue}
+              if width>700 && height>400, let n=w["kCGWindowNumber"] as? Int {print(n);break}
+          }
+          SWIFT
+          swiftc window.swift -o locate
+          export DO_NOT_TRACK=1 ZYRA_ANALYTICS_USE_RELEASE_CONFIG=0 ZYRA_OFFLINE=1
+          "$APP/Contents/MacOS/$EXE" --no-first-run > "$RUNNER_TEMP/zyra-boot.log" 2>&1 &
+          pid=$!
+          for i in 1 2 3; do
+            sleep 5
+            id="$(./locate "$pid")"
+            if [[ "$id" =~ ^[0-9]+$ ]]; then
+              /usr/sbin/screencapture -x -o -l"$id" "evidence/zyra-window-$i.png"
+              sips -g pixelWidth -g pixelHeight "evidence/zyra-window-$i.png"
+            fi
           done
-      - name: Privacy and patch checks
-        run: npm run privacy-check && git diff --check "$SOURCE_SHA^" "$SOURCE_SHA"
-      - name: Explain check scope
+          test -s evidence/zyra-window-3.png
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: zyra-086-macOS-render-checks
+          path: ${{ runner.temp }}/evidence
+          retention-days: 3
+          if-no-files-found: error
+  deb:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-086-dec29' && inputs.suite == 'deb'
+    runs-on: ubuntu-24.04
+    name: Verify installed paths in Linux packages
+    permissions:
+      actions: read
+      contents: read
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            desktop/resources/accessories
+            desktop/build/accessories
+      - name: Verify native workflow and associated build
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          echo '## Quick source checks' >> "$GITHUB_STEP_SUMMARY"
-          echo "Source: \`$SOURCE_SHA\`" >> "$GITHUB_STEP_SUMMARY"
-          echo 'Syntax, fast core regressions, privacy and selected Desktop contracts. No installer, native matrix or full Desktop acceptance. Request full checks for broader verification.' >> "$GITHUB_STEP_SUMMARY"
+          set -eu
+          [[ "$(git rev-parse HEAD)" = "$SHA" ]]
+          gh api repos/elsondev2/zyra/actions/runs/52433713716 | jq -e --arg sha "$SHA" '.head_sha==$sha and .event=="workflow_dispatch" and .head_branch=="master" and .path==".github/workflows/desktop-release.yml"'
+          gh api repos/elsondev2/zyra/actions/runs/52433713716/jobs | jq -e --arg sha "$SHA" 'any(.jobs[]; .name=="Build linux" and .head_sha==$sha and .conclusion=="success")'
+      - uses: actions/download-artifact@v4
+        with:
+          name: zyra-desktop-assets-linux
+          github-token: ${{ github.token }}
+          run-id: '52433713716'
+          path: ${{ runner.temp }}/dist
+      - name: Check four desktop entry points, executable and badges
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/linux"
+          dest="$RUNNER_TEMP/dist/Zyra-Desktop-0.8.6-Linux-x64"
+          sha256sum "$dest.deb" "$dest.AppImage" "$RUNNER_TEMP/dist/latest-linux.yml"
+          [[ "$(dpkg-deb -f "$dest.deb" Version)" = "0.8.6" ]]
+          dpkg-deb -x "$dest.deb" "$root"
+          ls "$root/usr/share/applications"
+          ls "$root/opt/Zyra"
+          test -x "$root/opt/Zyra/zyra-desktop"
+          for kind in browser files terminal devscope; do
+            item="$root/usr/share/applications/zyra-$kind.desktop"
+            cmp "desktop/build/accessories/zyra-$kind.desktop" "$item"
+            grep -Fx "Exec=/opt/Zyra/zyra-desktop --zyra-accessory=$kind" "$item"
+            test -x "$root$(sed -n 's/^TryExec=//p' "$item")"
+            cmp "desktop/resources/accessories/$kind.png" "$root$(sed -n 's/^Icon=//p' "$item")"
+          done
+          cd "$RUNNER_TEMP"
+          chmod +x "$dest.AppImage"
+          "$dest.AppImage" --appimage-extract 'resources/accessories/*.png'
+          for kind in browser files terminal devscope; do
+            cmp "$GITHUB_WORKSPACE/desktop/resources/accessories/$kind.png" "squashfs-root/resources/accessories/$kind.png"
+          done
+          echo 'Verified Debian entry points and icons in both packages.'
+  android:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-086-dec29' && inputs.suite == 'android'
+    runs-on: ubuntu-24.04
+    name: Compile Android and exercise voice consent
+    timeout-minutes: 35
+    steps:
+      - name: Validate source identity
+        shell: bash
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - name: Check out isolated review source
+        uses: actions/checkout@v4
+        with:
+          repository: elsondev2/zyra
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify checked out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Android unit tests
+        working-directory: mobile/android
+        run: bash ./gradlew :app:testDebugUnitTest --no-daemon --max-workers=2
+  winrelease:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-086-dec29' && inputs.suite == 'winrelease'
+    runs-on: windows-2025
+    name: Test installed release accessory shortcuts
+    permissions:
+      actions: read
+      contents: read
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+          sparse-checkout: desktop/resources/accessories
+      - name: Verify exact release source and build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$SHA"
+          gh api repos/elsondev2/zyra/actions/runs/52433713716 | jq -e --arg sha "$SHA" '.head_sha==$sha and .event=="workflow_dispatch" and .head_branch=="master" and .path==".github/workflows/desktop-release.yml"'
+          gh api repos/elsondev2/zyra/actions/runs/52433713716/jobs | jq -e --arg sha "$SHA" 'any(.jobs[]; .name=="Build windows" and .head_sha==$sha and .conclusion=="success")'
+      - uses: actions/download-artifact@v4
+        with:
+          name: zyra-desktop-assets-windows
+          github-token: ${{ github.token }}
+          run-id: '52433713716'
+          path: ${{ runner.temp }}/installer
+      - name: Verify release package and install on this clean worker
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or (git rev-parse HEAD) -cne $env:SHA) {throw 'Requires dedicated cloud runner and expected source'}
+          $d=Join-Path $env:RUNNER_TEMP 'installer'
+          $name='Zyra-Desktop-0.8.6-Windows-x64.exe'
+          $file=Join-Path $d $name
+          if ((Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'Programs\Zyra')) -or (Test-Path -LiteralPath (Join-Path $env:APPDATA 'Zyra'))) {throw 'Nonempty worker'}
+          $digest=(Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+          $s=[Convert]::ToBase64String([Convert]::FromHexString((Get-FileHash -LiteralPath $file -Algorithm SHA512).Hash))
+          $feed=Get-Content -LiteralPath (Join-Path $d 'latest.yml') -Raw
+          if (!$feed.Contains($name) -or !$feed.Contains($s)) {throw 'Expected release installer in latest.yml'}
+          $null=New-Item -Path (Join-Path $env:RUNNER_TEMP 'evidence') -ItemType Directory -Force
+          "$digest  $name" | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'evidence/package.sha256.txt') -Encoding utf8
+          $install=Start-Process -FilePath $file -WindowStyle Hidden -ArgumentList '/S' -Wait -PassThru
+          if ($install.ExitCode -ne 0) {throw 'Hosted setup failed'}
+          $exe = Get-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'Programs\Zyra\Zyra.exe')
+          if ($exe.VersionInfo.ProductVersion -notmatch '^0\.8\.6($|\.)') {throw 'Unexpected release app'}
+      - name: Verify native window IDs, launcher arguments and visible accessories
+        shell: pwsh
+        run: |
+          @'
+          $ErrorActionPreference = 'Stop'
+          $install = Join-Path $env:LOCALAPPDATA 'Programs\Zyra'
+          $expectedExe = Join-Path $install 'Zyra.exe'
+          $folder = Join-Path ([Environment]::GetFolderPath('Programs')) 'Zyra Accessories'
+          $links = [ordered]@{ browser = 'Browser'; terminal = 'Terminal'; files = 'File Explorer'; devscope = 'DevScope' }
+          if (-not (Test-Path -LiteralPath $expectedExe -PathType Leaf)) { throw 'Missing desktop executable' }
+          if (-not (Test-Path -LiteralPath $folder -PathType Container)) { throw 'Missing release shortcuts folder' }
+          $wsh = New-Object -ComObject WScript.Shell
+          $explorer = New-Object -ComObject Shell.Application
+          $menu = $explorer.NameSpace($folder)
+          if (-not $menu) { throw 'Could not resolve shortcuts' }
+          foreach ($item in $links.GetEnumerator()) {
+              $kind = $item.Key
+              $name = 'Zyra ' + $item.Value + ''
+              $path = Join-Path $folder ($name+'.lnk')
+              if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {throw "Missing $name"}
+              $shortcut = $wsh.CreateShortcut($path)
+              $target = $shortcut.TargetPath
+              $appId = $menu.ParseName(($name+'.lnk')).ExtendedProperty('System.AppUserModel.ID')
+              $expectedIcon = Join-Path $install ('resources\accessories\'+$kind+'.ico')
+              $icon = $shortcut.IconLocation -replace ',\s*0$',''
+              $id = 'app.zyra.desktop.'+$kind
+              if ($target -ne $expectedExe) { throw "Wrong $name shortcut target" }
+              if ($appId -cne $id) {throw "Expected $id, found $appId"}
+              if ($shortcut.Arguments -cne ('--zyra-accessory='+$kind)) {throw "Wrong arguments for $name"}
+              if ($icon -ne $expectedIcon) {throw "Wrong $name icon $icon"}
+              $iconHash = (Get-FileHash -LiteralPath $icon -Algorithm SHA256).Hash
+              $expectedHash = (Get-FileHash -LiteralPath ('desktop\resources\accessories\'+$kind+'.ico') -Algorithm SHA256).Hash
+              if ($iconHash -ne $expectedHash) {throw "Icon content mismatch for $name"}
+              [PSCustomObject]@{kind=$kind;name=$name;appId=$appId;arguments=$shortcut.Arguments;iconSha256=$iconHash}
+          }
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'check-shortcuts.ps1') -Encoding utf8
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REPOSITORY -ne 'elsondev2/zyra' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REF -ne 'refs/heads/checks/zyra-086-dec29') { throw 'Hosted review only' }
+          $env:ZYRA_ANALYTICS_USE_RELEASE_CONFIG='0'
+          $env:ZYRA_OFFLINE='1'
+          $env:DO_NOT_TRACK='1'
+          $testDir = Join-Path $env:RUNNER_TEMP 'evidence'
+          $null=New-Item -Path $testDir -ItemType Directory -Force
+          $rows = @(& (Join-Path $env:RUNNER_TEMP 'check-shortcuts.ps1'))
+          if ($rows.Count -ne 4) {throw 'Unexpected shortcut count'}
+          $rows | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $testDir 'shortcuts.json')
+          $rows | Format-Table kind,appId,arguments
+          $setup = Join-Path $env:APPDATA 'Zyra\setup'
+          $state = Join-Path $setup 'onboarding.json'
+          if (Test-Path -LiteralPath $state) {throw 'Requires a clean hosted worker'}
+          $null=New-Item -Path $setup -ItemType Directory -Force
+          $projects = Join-Path $env:RUNNER_TEMP 'demo-projects'
+          $null=New-Item -Path $projects -ItemType Directory
+          $now=[datetime]::UtcNow.ToString('o')
+          $synthetic = @{
+              schemaVersion=1;flowVersion=2;revision=1;status='completed';currentStep='review'
+              completedSteps=@('welcome','connect-openai','appearance','projects','review')
+              reviewActive=$false;startedAt=$now;updatedAt=$now;completedAt=$now
+              data=@{
+                  auth=@{method='api-key';verifiedAt=$now;label='Offline UI fixture'}
+                  appearance=@{appearanceThemeMode='dark';appearanceLightTheme='light';appearanceDarkTheme='vercel';appearanceUiFont='Inter';appearanceCodeFont='Consolas';accessibilityReduceMotion=$false}
+                  projects=@{projectsFolder=$projects}
+              }
+          }
+          [IO.File]::WriteAllText($state, ($synthetic | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
+          $preferences=@{schemaVersion=1;revision=1;shared=@{projectsFolder=$projects;appearanceThemeMode='dark';appearanceDarkTheme='vercel'};surfaces=@{desktop=@{};browser=@{}};migrations=@{desktopLegacyV4CompletedAt=$now};updatedAt=$now}
+          [IO.File]::WriteAllText((Join-Path $setup 'device-preferences.json'),($preferences | ConvertTo-Json -Depth 6),[Text.UTF8Encoding]::new($false))
+          foreach ($project in @('Atlas','Calendar','Compass','Skyline','Studio','Maple','Workshop')) {
+              $dir=Join-Path $projects $project
+              $null=New-Item -Path $dir -ItemType Directory
+              if ($project -eq 'Calendar') { [IO.File]::WriteAllText((Join-Path $dir 'pyproject.toml'),"[project]") }
+              elseif ($project -eq 'Compass') { [IO.File]::WriteAllText((Join-Path $dir 'go.mod'),"module compass") }
+              elseif ($project -eq 'Studio') { [IO.File]::WriteAllText((Join-Path $dir 'Cargo.toml'),"[package]") }
+              else { [IO.File]::WriteAllText((Join-Path $dir 'package.json'),(@{name=$project.ToLowerInvariant();version='1.0.0';dependencies=@{react='19.0.0'}}|ConvertTo-Json)) }
+          }
+          Add-Type -AssemblyName System.Drawing
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Collections.Generic;
+          using System.Diagnostics;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          public static class StableWindows {
+              [StructLayout(LayoutKind.Sequential, Pack=4)]
+              public struct PropertyKey { public Guid group; public uint number; }
+              [StructLayout(LayoutKind.Explicit, Size=24)]
+              public struct Value { [FieldOffset(0)] public ushort type; [FieldOffset(8)] public IntPtr pointer; }
+              [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+              interface IPropertyStore {
+                  uint GetCount();
+                  void GetAt(uint index, out PropertyKey key);
+                  void GetValue(ref PropertyKey key, out Value result);
+                  void SetValue(ref PropertyKey key, ref Value data);
+                  void Commit();
+              }
+              [DllImport("shell32.dll", PreserveSig=false)]
+              static extern void SHGetPropertyStoreForWindow(IntPtr window, ref Guid riid, [MarshalAs(UnmanagedType.Interface)] out IPropertyStore store);
+              [DllImport("ole32.dll")] static extern int PropVariantClear(ref Value value);
+              delegate bool Callback(IntPtr handle, IntPtr state);
+              [DllImport("user32.dll")] static extern bool EnumWindows(Callback cb, IntPtr state);
+              [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr handle);
+              [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr handle, out int pid);
+              [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr handle, StringBuilder buffer, int size);
+              [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr handle, out Rect data);
+              [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr handle, IntPtr dc, uint flags);
+              public struct Rect { public int left,top,right,bottom; }
+              public class Window { public int pid; public IntPtr handle; public string title; public string id; public int width,height; }
+              static string Identity(IntPtr handle){
+                  Guid iid=typeof(IPropertyStore).GUID; IPropertyStore store;
+                  SHGetPropertyStoreForWindow(handle, ref iid, out store);
+                  try {
+                      var key=new PropertyKey{ group=new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"),number=5};
+                      Value v; store.GetValue(ref key, out v);
+                      try { return v.type==31 ? Marshal.PtrToStringUni(v.pointer) : ""; }
+                      finally { PropVariantClear(ref v); }
+                  } finally { Marshal.ReleaseComObject(store); }
+              }
+              public static List<Window> Read(int[] allowed){
+                  var result=new List<Window>();
+                  EnumWindows((handle,state)=>{
+                      int pid;
+                      GetWindowThreadProcessId(handle,out pid);
+                      if (Array.IndexOf(allowed,pid)<0 || !IsWindowVisible(handle)) return true;
+                      StringBuilder b=new StringBuilder(512); GetWindowText(handle,b,512);
+                      Rect rect; GetWindowRect(handle,out rect);
+                      if(b.Length>0 && rect.right-rect.left>50 && rect.bottom-rect.top>50){
+                          string id;
+                          try { id=Identity(handle); }
+                          catch (Exception e){ id=e.GetType().Name+":"+e.HResult; }
+                          result.Add(new Window{pid=pid,handle=handle,title=b.ToString(),id=id,width=rect.right-rect.left,height=rect.bottom-rect.top});
+                      }
+                      return true;
+                  },IntPtr.Zero);
+                  return result;
+              }
+          }
+          '@
+          function Get-HostedWindows {
+              $ids = @(Get-Process -Name 'Zyra' -ErrorAction SilentlyContinue | Where-Object {$_.Path -eq (Join-Path $env:LOCALAPPDATA 'Programs\Zyra\Zyra.exe')} | Select-Object -ExpandProperty Id)
+              if ($ids.Count -gt 0) { [StableWindows]::Read([int[]]$ids) }
+          }
+          function Save-HostedWindow($window,$name) {
+              $b=[Drawing.Bitmap]::new($window.width,$window.height)
+              $g=[Drawing.Graphics]::FromImage($b)
+              $dc=$g.GetHdc()
+              try {$ok=[StableWindows]::PrintWindow($window.handle,$dc,2)}
+              finally {$g.ReleaseHdc($dc);$g.Dispose()}
+              if ($ok) { $b.Save((Join-Path $testDir ($name+'.png')),[Drawing.Imaging.ImageFormat]::Png) }
+              $b.Dispose()
+          }
+          $menu=Join-Path ([Environment]::GetFolderPath('Programs')) 'Zyra Accessories'
+          $i=0
+          $timer=[Diagnostics.Stopwatch]::StartNew()
+          foreach($row in $rows) {
+              $i++
+              $path=Join-Path $menu ($row.name+'.lnk')
+              $start=$timer.ElapsedMilliseconds
+              $shortcutShell = New-Object -ComObject Shell.Application
+              $shortcutShell.NameSpace($menu).ParseName((Split-Path -Leaf $path)).InvokeVerb()
+              $current=@()
+              do {
+                  Start-Sleep -Milliseconds 240
+                  $list=@(Get-HostedWindows)
+                  $current=@($list | Where-Object {$_.title.StartsWith($row.name) -and $_.id -ceq $row.appId})
+              } until ($current.Count -eq 1 -or $timer.ElapsedMilliseconds-$start -gt 30000)
+              $elapsed=$timer.ElapsedMilliseconds-$start
+              Start-Sleep -Seconds 5
+              $list=@(Get-HostedWindows)
+              $list | Format-Table pid,title,id,width,height
+              $list | Select-Object pid,title,id,width,height | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $testDir ($row.kind+'.json'))
+              $current=@($list | Where-Object {$_.title.StartsWith($row.name) -and $_.id -ceq $row.appId})
+              if ($current.Count -ne 1) {throw "Unexpected window identity for $($row.name)"}
+              if ($row.kind -eq 'browser' -and $current[0].title -notlike '*Choose a profile*') {throw 'Browser did not enter chooser'}
+              Write-Output "$($row.kind) ready after $elapsed ms"
+              Save-HostedWindow $current[0] $row.kind
+              if ($list.Count -ne $i) {throw 'Main chat or duplicate visible on accessory launch'}
+          }
+          $ids=@($list | Select-Object -ExpandProperty id -Unique)
+          if ($ids.Count -ne 4) {throw 'Duplicate native ID'}
+          if (@($list | Select-Object -ExpandProperty pid -Unique).Count -ne 1) {throw 'Expected one shared desktop process'}
+          Write-Output 'Four native IDs verified against the installed shortcuts and cold/warm launch windows'
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: zyra-086-Windows-render-checks
+          path: ${{ runner.temp }}/evidence
+          retention-days: 3
+          if-no-files-found: warn
+  launchers:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-086-dec29' && inputs.suite == 'launchers'
+    runs-on: windows-2025
+    name: Test installed Preview accessory shortcuts
+    permissions:
+      actions: read
+      contents: read
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+          sparse-checkout: desktop/resources/accessories
+      - uses: actions/download-artifact@v4
+        with:
+          name: zyra-preview-windows-52434819085-1
+          github-token: ${{ github.token }}
+          run-id: '52434819085'
+          path: ${{ runner.temp }}/installer
+      - name: Verify exact candidate, then install on this clean runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or (git rev-parse HEAD) -cne $env:SHA) {throw 'Requires dedicated cloud runner and expected source'}
+          $d=Join-Path $env:RUNNER_TEMP 'installer'
+          $meta=Get-Content -LiteralPath (Join-Path $d 'preview.json') -Raw | ConvertFrom-Json
+          $name='Zyra-Preview-0.8.6-dev.129-Windows-x64.exe'
+          $expected='951e9a505af2c45801b20de9287607ab73e8d9141c23e800ed2662c58495da80'
+          $file=Join-Path $d $name
+          if ($meta.source.sha -cne $env:SHA -or $meta.source.repository -cne 'justelson/zyra' -or $meta.build.runId -ne '52434819085' -or $meta.installer.name -cne $name -or $meta.installer.sha256 -ne $expected -or (Get-FileHash -LiteralPath $file).Hash -ne $expected) { throw 'Unexpected installer identity' }
+          if ((Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'Programs\zyra-desktop')) -or (Test-Path -LiteralPath (Join-Path $env:APPDATA 'Zyra Preview'))) {throw 'Nonempty worker'}
+          $install=Start-Process -FilePath $file -WindowStyle Hidden -ArgumentList '/S' -Wait -PassThru
+          if ($install.ExitCode -ne 0) {throw 'Hosted setup failed'}
+      - name: Verify native window IDs, launcher arguments and visible accessories
+        shell: pwsh
+        run: |
+          @'
+          $ErrorActionPreference = 'Stop'
+          $install = Join-Path $env:LOCALAPPDATA 'Programs\zyra-desktop'
+          $expectedExe = Join-Path $install 'Zyra Preview.exe'
+          $folder = Join-Path ([Environment]::GetFolderPath('Programs')) 'Zyra Accessories (Preview)'
+          $links = [ordered]@{ browser = 'Browser'; terminal = 'Terminal'; files = 'File Explorer'; devscope = 'DevScope' }
+          if (-not (Test-Path -LiteralPath $expectedExe -PathType Leaf)) { throw 'Missing desktop executable' }
+          if (-not (Test-Path -LiteralPath $folder -PathType Container)) { throw 'Missing Preview shortcuts folder' }
+          $wsh = New-Object -ComObject WScript.Shell
+          $explorer = New-Object -ComObject Shell.Application
+          $menu = $explorer.NameSpace($folder)
+          if (-not $menu) { throw 'Could not resolve shortcuts' }
+          foreach ($item in $links.GetEnumerator()) {
+              $kind = $item.Key
+              $name = 'Zyra ' + $item.Value + ' (Preview)'
+              $path = Join-Path $folder ($name+'.lnk')
+              if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {throw "Missing $name"}
+              $shortcut = $wsh.CreateShortcut($path)
+              $target = $shortcut.TargetPath
+              $appId = $menu.ParseName(($name+'.lnk')).ExtendedProperty('System.AppUserModel.ID')
+              $expectedIcon = Join-Path $install ('resources\accessories\'+$kind+'.ico')
+              $icon = $shortcut.IconLocation -replace ',\s*0$',''
+              $id = 'app.zyra.desktop.preview.'+$kind
+              if ($target -ne $expectedExe) { throw "Wrong $name shortcut target" }
+              if ($appId -cne $id) {throw "Expected $id, found $appId"}
+              if ($shortcut.Arguments -cne ('--zyra-accessory='+$kind)) {throw "Wrong arguments for $name"}
+              if ($icon -ne $expectedIcon) {throw "Wrong $name icon $icon"}
+              $iconHash = (Get-FileHash -LiteralPath $icon -Algorithm SHA256).Hash
+              $expectedHash = (Get-FileHash -LiteralPath ('desktop\resources\accessories\'+$kind+'.ico') -Algorithm SHA256).Hash
+              if ($iconHash -ne $expectedHash) {throw "Icon content mismatch for $name"}
+              [PSCustomObject]@{kind=$kind;name=$name;appId=$appId;arguments=$shortcut.Arguments;iconSha256=$iconHash}
+          }
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'check-shortcuts.ps1') -Encoding utf8
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REPOSITORY -ne 'elsondev2/zyra' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REF -ne 'refs/heads/checks/zyra-086-dec29') { throw 'Hosted review only' }
+          $env:ZYRA_ANALYTICS_USE_RELEASE_CONFIG='0'
+          $env:ZYRA_OFFLINE='1'
+          $env:DO_NOT_TRACK='1'
+          $testDir = Join-Path $env:RUNNER_TEMP 'evidence'
+          $null=New-Item -Path $testDir -ItemType Directory -Force
+          $rows = @(& (Join-Path $env:RUNNER_TEMP 'check-shortcuts.ps1'))
+          if ($rows.Count -ne 4) {throw 'Unexpected shortcut count'}
+          $rows | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $testDir 'shortcuts.json')
+          $rows | Format-Table kind,appId,arguments
+          $setup = Join-Path $env:APPDATA 'Zyra Preview\setup'
+          $state = Join-Path $setup 'onboarding.json'
+          if (Test-Path -LiteralPath $state) {throw 'Requires a clean hosted worker'}
+          $null=New-Item -Path $setup -ItemType Directory -Force
+          $projects = Join-Path $env:RUNNER_TEMP 'demo-projects'
+          $null=New-Item -Path $projects -ItemType Directory
+          $now=[datetime]::UtcNow.ToString('o')
+          $synthetic = @{
+              schemaVersion=1;flowVersion=2;revision=1;status='completed';currentStep='review'
+              completedSteps=@('welcome','connect-openai','appearance','projects','review')
+              reviewActive=$false;startedAt=$now;updatedAt=$now;completedAt=$now
+              data=@{
+                  auth=@{method='api-key';verifiedAt=$now;label='Offline UI fixture'}
+                  appearance=@{appearanceThemeMode='dark';appearanceLightTheme='light';appearanceDarkTheme='vercel';appearanceUiFont='Inter';appearanceCodeFont='Consolas';accessibilityReduceMotion=$false}
+                  projects=@{projectsFolder=$projects}
+              }
+          }
+          [IO.File]::WriteAllText($state, ($synthetic | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
+          $preferences=@{schemaVersion=1;revision=1;shared=@{projectsFolder=$projects;appearanceThemeMode='dark';appearanceDarkTheme='vercel'};surfaces=@{desktop=@{};browser=@{}};migrations=@{desktopLegacyV4CompletedAt=$now};updatedAt=$now}
+          [IO.File]::WriteAllText((Join-Path $setup 'device-preferences.json'),($preferences | ConvertTo-Json -Depth 6),[Text.UTF8Encoding]::new($false))
+          foreach ($project in @('Atlas','Calendar','Compass','Skyline','Studio','Maple','Workshop')) {
+              $dir=Join-Path $projects $project
+              $null=New-Item -Path $dir -ItemType Directory
+              if ($project -eq 'Calendar') { [IO.File]::WriteAllText((Join-Path $dir 'pyproject.toml'),"[project]") }
+              elseif ($project -eq 'Compass') { [IO.File]::WriteAllText((Join-Path $dir 'go.mod'),"module compass") }
+              elseif ($project -eq 'Studio') { [IO.File]::WriteAllText((Join-Path $dir 'Cargo.toml'),"[package]") }
+              else { [IO.File]::WriteAllText((Join-Path $dir 'package.json'),(@{name=$project.ToLowerInvariant();version='1.0.0';dependencies=@{react='19.0.0'}}|ConvertTo-Json)) }
+          }
+          Add-Type -AssemblyName System.Drawing
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Collections.Generic;
+          using System.Diagnostics;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          public static class PreviewWindows {
+              [StructLayout(LayoutKind.Sequential, Pack=4)]
+              public struct PropertyKey { public Guid group; public uint number; }
+              [StructLayout(LayoutKind.Explicit, Size=24)]
+              public struct Value { [FieldOffset(0)] public ushort type; [FieldOffset(8)] public IntPtr pointer; }
+              [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+              interface IPropertyStore {
+                  uint GetCount();
+                  void GetAt(uint index, out PropertyKey key);
+                  void GetValue(ref PropertyKey key, out Value result);
+                  void SetValue(ref PropertyKey key, ref Value data);
+                  void Commit();
+              }
+              [DllImport("shell32.dll", PreserveSig=false)]
+              static extern void SHGetPropertyStoreForWindow(IntPtr window, ref Guid riid, [MarshalAs(UnmanagedType.Interface)] out IPropertyStore store);
+              [DllImport("ole32.dll")] static extern int PropVariantClear(ref Value value);
+              delegate bool Callback(IntPtr handle, IntPtr state);
+              [DllImport("user32.dll")] static extern bool EnumWindows(Callback cb, IntPtr state);
+              [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr handle);
+              [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr handle, out int pid);
+              [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr handle, StringBuilder buffer, int size);
+              [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr handle, out Rect data);
+              [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr handle, IntPtr dc, uint flags);
+              public struct Rect { public int left,top,right,bottom; }
+              public class Window { public int pid; public IntPtr handle; public string title; public string id; public int width,height; }
+              static string Identity(IntPtr handle){
+                  Guid iid=typeof(IPropertyStore).GUID; IPropertyStore store;
+                  SHGetPropertyStoreForWindow(handle, ref iid, out store);
+                  try {
+                      var key=new PropertyKey{ group=new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"),number=5};
+                      Value v; store.GetValue(ref key, out v);
+                      try { return v.type==31 ? Marshal.PtrToStringUni(v.pointer) : ""; }
+                      finally { PropVariantClear(ref v); }
+                  } finally { Marshal.ReleaseComObject(store); }
+              }
+              public static List<Window> Read(int[] allowed){
+                  var result=new List<Window>();
+                  EnumWindows((handle,state)=>{
+                      int pid;
+                      GetWindowThreadProcessId(handle,out pid);
+                      if (Array.IndexOf(allowed,pid)<0 || !IsWindowVisible(handle)) return true;
+                      StringBuilder b=new StringBuilder(512); GetWindowText(handle,b,512);
+                      Rect rect; GetWindowRect(handle,out rect);
+                      if(b.Length>0 && rect.right-rect.left>50 && rect.bottom-rect.top>50){
+                          string id;
+                          try { id=Identity(handle); }
+                          catch (Exception e){ id=e.GetType().Name+":"+e.HResult; }
+                          result.Add(new Window{pid=pid,handle=handle,title=b.ToString(),id=id,width=rect.right-rect.left,height=rect.bottom-rect.top});
+                      }
+                      return true;
+                  },IntPtr.Zero);
+                  return result;
+              }
+          }
+          '@
+          function Get-HostedWindows {
+              $ids = @(Get-Process -Name 'Zyra Preview' -ErrorAction SilentlyContinue | Where-Object {$_.Path -eq (Join-Path $env:LOCALAPPDATA 'Programs\zyra-desktop\Zyra Preview.exe')} | Select-Object -ExpandProperty Id)
+              if ($ids.Count -gt 0) { [PreviewWindows]::Read([int[]]$ids) }
+          }
+          function Save-HostedWindow($window,$name) {
+              $b=[Drawing.Bitmap]::new($window.width,$window.height)
+              $g=[Drawing.Graphics]::FromImage($b)
+              $dc=$g.GetHdc()
+              try {$ok=[PreviewWindows]::PrintWindow($window.handle,$dc,2)}
+              finally {$g.ReleaseHdc($dc);$g.Dispose()}
+              if ($ok) { $b.Save((Join-Path $testDir ($name+'.png')),[Drawing.Imaging.ImageFormat]::Png) }
+              $b.Dispose()
+          }
+          $menu=Join-Path ([Environment]::GetFolderPath('Programs')) 'Zyra Accessories (Preview)'
+          $i=0
+          $timer=[Diagnostics.Stopwatch]::StartNew()
+          foreach($row in $rows) {
+              $i++
+              $path=Join-Path $menu ($row.name+'.lnk')
+              $start=$timer.ElapsedMilliseconds
+              $shortcutShell = New-Object -ComObject Shell.Application
+              $shortcutShell.NameSpace($menu).ParseName((Split-Path -Leaf $path)).InvokeVerb()
+              $current=@()
+              do {
+                  Start-Sleep -Milliseconds 240
+                  $list=@(Get-HostedWindows)
+                  $current=@($list | Where-Object {$_.title.StartsWith($row.name) -and $_.id -ceq $row.appId})
+              } until ($current.Count -eq 1 -or $timer.ElapsedMilliseconds-$start -gt 30000)
+              $elapsed=$timer.ElapsedMilliseconds-$start
+              Start-Sleep -Seconds 5
+              $list=@(Get-HostedWindows)
+              $list | Format-Table pid,title,id,width,height
+              $list | Select-Object pid,title,id,width,height | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $testDir ($row.kind+'.json'))
+              $current=@($list | Where-Object {$_.title.StartsWith($row.name) -and $_.id -ceq $row.appId})
+              if ($current.Count -ne 1) {throw "Unexpected window identity for $($row.name)"}
+              if ($row.kind -eq 'browser' -and $current[0].title -notlike '*Choose a profile*') {throw 'Browser did not enter chooser'}
+              Write-Output "$($row.kind) ready after $elapsed ms"
+              Save-HostedWindow $current[0] $row.kind
+              if ($list.Count -ne $i) {throw 'Main chat or duplicate visible on accessory launch'}
+          }
+          $ids=@($list | Select-Object -ExpandProperty id -Unique)
+          if ($ids.Count -ne 4) {throw 'Duplicate native ID'}
+          if (@($list | Select-Object -ExpandProperty pid -Unique).Count -ne 1) {throw 'Expected one shared desktop process'}
+          Write-Output 'Four native IDs verified against the installed shortcuts and cold/warm launch windows'
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: zyra-086-Windows-render-checks
+          path: ${{ runner.temp }}/evidence
+          retention-days: 3
+          if-no-files-found: warn
