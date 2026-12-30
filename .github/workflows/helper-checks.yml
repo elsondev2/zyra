@@ -1,79 +1,496 @@
-name: Helper quick checks
-run-name: Quick checks ${{ inputs.source_sha }}
+name: Zyra 0.8.7 review
+run-name: Review 0.8.7 ${{ inputs.source_sha }} ${{ inputs.suite }}
 on:
   workflow_dispatch:
     inputs:
-      source_repository:
-        description: Public source repository
-        required: true
-        default: justelson/zyra
-        type: string
       source_sha:
-        description: Exact source commit
+        description: Exact source tree to review
+        type: string
         required: true
-        type: string
-      source_pr:
-        description: Original PR number for superseded quick-check cancellation
-        type: string
-      desktop_checks:
-        description: Include Desktop dependencies, typecheck and leaf contracts
-        type: boolean
-        default: true
+      suite:
+        description: Isolated checks
+        type: choice
+        required: true
+        options: [baseline, contracts, release, bundle, ui, native, debug, verify, retry, windows, linux]
 permissions:
   contents: read
-concurrency:
-  group: quick-${{ inputs.source_repository }}-${{ inputs.source_pr || 'manual' }}
-  cancel-in-progress: true
+env:
+  SHA: ${{ inputs.source_sha }}
+  NODE_OPTIONS: --max-old-space-size=6144
 jobs:
-  quick:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    env:
-      SOURCE_REPOSITORY: ${{ inputs.source_repository }}
-      SOURCE_SHA: ${{ inputs.source_sha }}
+  reproduce:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-087-dec30' && inputs.suite == 'baseline'
+    runs-on: windows-2025
+    name: Reproduce the original Windows all-users in-app upgrade
+    timeout-minutes: 12
     steps:
-      - name: Validate source request
-        env:
-          ALLOWED_SOURCE: ${{ vars.ZYRA_SOURCE_REPOSITORY || 'justelson/zyra' }}
-        run: |
-          test "$SOURCE_REPOSITORY" = "$ALLOWED_SOURCE"
-          test "$GITHUB_REPOSITORY" != "$ALLOWED_SOURCE"
-          [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
-      - name: Check out exact source
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          repository: ${{ inputs.source_repository }}
-          ref: ${{ inputs.source_sha }}
-          fetch-depth: 2
           persist-credentials: false
-      - name: Verify checkout identity
-        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          sparse-checkout: .github/review
       - uses: actions/setup-node@v4
         with:
+          node-version: 22
+      - name: Install 0.8.0 and observe the published 0.8.6 update with a disposable profile
+        run: ./.github/review/hosted-upgrade.ps1 -Scope machine -Action reproduce
+
+  linux:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-087-dec30' && (inputs.suite == 'contracts' || inputs.suite == 'release')
+    runs-on: ubuntu-24.04
+    name: Repository and types
+    timeout-minutes: 55
+    steps:
+      - name: Validate source identity
+        shell: bash
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - name: Check out isolated review source
+        uses: actions/checkout@v6
+        with:
+          repository: elsondev2/zyra
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify checked out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-node@v6
+        with:
           node-version: '22.22.0'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.9
-      - name: Install core test dependencies
-        run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Install Desktop test dependencies
-        if: inputs.desktop_checks
-        run: npm --prefix desktop ci --no-audit --no-fund
-      - name: Quick core regression checks
-        run: npm run check:quick
-      - name: Desktop type contracts
-        if: inputs.desktop_checks
-        run: npm --prefix desktop run typecheck
-      - name: Available Desktop leaf contracts
-        if: inputs.desktop_checks
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-dotnet@v4
+        if: runner.os == 'Windows'
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install isolated root dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
+      - name: Install isolated Desktop dependencies
+        run: npm --prefix desktop ci --no-audit --no-fund --prefer-offline
+      - name: Prepare Linux Electron sandbox helper and virtual display
+        shell: bash
         run: |
-          for target in test-preview-identity.ts test-assistant-agent-conversations.ts test-assistant-live-end-alignment.ts; do
-            if test -f "desktop/scripts/$target"; then bun "desktop/scripts/$target"; else echo "Source revision has no $target target"; fi
-          done
-      - name: Privacy and patch checks
-        run: npm run privacy-check && git diff --check "$SOURCE_SHA^" "$SOURCE_SHA"
-      - name: Explain check scope
+          test -f desktop/node_modules/electron/dist/chrome-sandbox
+          sudo chown root:root desktop/node_modules/electron/dist/chrome-sandbox
+          sudo chmod 4755 desktop/node_modules/electron/dist/chrome-sandbox
+          command -v xvfb-run >/dev/null 2>&1 || { echo 'xvfb-run is required on the Ubuntu release runner' >&2; exit 1; }
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y gnome-keyring libsecret-1-0 libglib2.0-bin
+          command -v dbus-run-session
+      - name: Check privacy, version and licenses
+        if: ${{ !cancelled() }}
+        shell: bash
         run: |
-          echo '## Quick source checks' >> "$GITHUB_STEP_SUMMARY"
-          echo "Source: \`$SOURCE_SHA\`" >> "$GITHUB_STEP_SUMMARY"
-          echo 'Syntax, fast core regressions, privacy and selected Desktop contracts. No installer, native matrix or full Desktop acceptance. Request full checks for broader verification.' >> "$GITHUB_STEP_SUMMARY"
+          git diff --check HEAD^ HEAD
+          npm run privacy-check
+          npm run licenses:check
+          node bin/zyra.mjs --version
+          node desktop/scripts/release/preflight.mjs --mode=contract --expected-version=0.8.7
+          npm --prefix desktop run test:release-infra
+      - name: Check TypeScript for Desktop
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          npm --prefix desktop run typecheck
+      - name: Check TypeScript for browser runtime
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          npm --prefix desktop run typecheck:browser-runtime
+      - name: Run repository release checks
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          dbus-run-session -- xvfb-run -a --server-args="-screen 0 1920x1080x24" bash desktop/scripts/release/linux-native-test-session.sh npm run check
+  windows:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-087-dec30' && (inputs.suite == 'contracts' || inputs.suite == 'release')
+    name: Windows ${{ matrix.area }}
+    runs-on: windows-2025
+    timeout-minutes: 47
+    strategy:
+      fail-fast: false
+      matrix:
+        area: [installer, browser]
+    steps:
+      - name: Validate source identity
+        shell: bash
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - name: Check out isolated review source
+        uses: actions/checkout@v6
+        with:
+          repository: elsondev2/zyra
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify checked out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.22.0'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-dotnet@v4
+        if: runner.os == 'Windows'
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install isolated root dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
+      - name: Install isolated Desktop dependencies
+        run: npm --prefix desktop ci --no-audit --no-fund --prefer-offline
+      - name: Verify actual Windows handoff, retry, recovery, guards and refusal
+        if: matrix.area == 'installer'
+        shell: bash
+        run: |
+          npm run test:agent-update
+          cd desktop
+          npm run test:update-preflight
+      - name: Compare direct and peer chat ownership, configuration and local work
+        if: ${{ !cancelled() && matrix.area == 'installer' }}
+        shell: bash
+        run: |
+          npm run test:side-chats
+          npm run test:subagent-messages
+          cd desktop
+          bun run test:assistant-thread-collaboration
+          bun run test:assistant-steering
+      - name: Exercise compaction checkpoints and retries
+        if: ${{ !cancelled() && matrix.area == 'installer' }}
+        shell: bash
+        run: |
+          node scripts/test-session-append.mjs
+          npm run test:context-cache
+      - name: Verify drafts, profiles, transfer and native windows
+        if: matrix.area == 'browser'
+        shell: bash
+        run: |
+          cd desktop
+          bun run test:browser-drafts
+          bun run test:accessories
+          bun run test:browser-workspace-persistence
+          bun run test:browser-new-tab-layout
+          bun run test:browser-surface-recovery
+      - name: Validate isolated site decisions and sign-in handling
+        if: ${{ !cancelled() && matrix.area == 'browser' }}
+        shell: bash
+        run: |
+          cd desktop
+          bun run test:browser-site-permissions
+          bun run test:browser-signin
+      - name: Validate extension review and persistence
+        if: ${{ !cancelled() && matrix.area == 'browser' }}
+        shell: bash
+        run: |
+          cd desktop
+          bun run test:browser-web-store-install
+          bun run test:browser-extension-compatibility
+      - name: Verify shortcuts, fullscreen, recording state and playback
+        if: ${{ !cancelled() && matrix.area == 'browser' }}
+        shell: bash
+        run: |
+          cd desktop
+          bun run test:shortcut-focus
+          node scripts/test-browser-fullscreen.mjs
+          bun run test:browser-playback
+          bun run test:browser-page-capture
+          bun run test:browser-recording
+          bun run test:browser-assistant-bridge
+          bun run test:browser-webview-presentation
+      - name: Validate desktop readiness and branding
+        if: ${{ !cancelled() && matrix.area == 'installer' }}
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check Pillow==11.3.0
+          cd desktop
+          npm run test:branding
+          bun run test:release-readiness
+      - name: Check Windows runtime, packaging and native smoke tests
+        if: ${{ !cancelled() && matrix.area == 'installer' }}
+        shell: bash
+        run: |
+          cd desktop
+          npm run release:prepare -- --platform=windows
+          npm run runtime:validate
+          npm run test:packaged-runtime
+          npm run test:native-abi
+          npm run smoke:protected-media
+  diagnose:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-087-dec30' && (inputs.suite == 'ui' || inputs.suite == 'debug')
+    name: Recheck Windows device cases and diagnose installer and storage
+    runs-on: windows-2025
+    timeout-minutes: 18
+    steps:
+      - name: Validate source identity
+        shell: bash
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - name: Check out isolated review source
+        uses: actions/checkout@v6
+        with:
+          repository: elsondev2/zyra
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify checked out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.22.0'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-dotnet@v5
+        if: runner.os == 'Windows'
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install isolated root dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
+      - name: Install isolated Desktop dependencies
+        run: npm --prefix desktop ci --no-audit --no-fund --prefer-offline
+      - name: Load scoped review scripts only
+        shell: bash
+        run: |
+          git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git archive "$GITHUB_SHA" .github/review | tar -xf -
+      - name: Trace synthetic file handoffs on the runner
+        run: node .github/review/diagnose.mjs
+      - name: Confirm the two submitted forms and unsubmitted drafts
+        if: ${{ !cancelled() && inputs.suite == 'ui' }}
+        run: npm --prefix desktop run test:browser-drafts
+      - name: Confirm synthetic device decisions and system denial
+        if: ${{ !cancelled() && inputs.suite == 'ui' }}
+        run: npm --prefix desktop run test:browser-site-permissions
+      - name: Verify sign-in handoff
+        if: ${{ !cancelled() && inputs.suite == 'ui' }}
+        run: npm --prefix desktop run test:browser-signin
+      - name: Verify fullscreen transitions, playback and capture
+        if: ${{ !cancelled() && inputs.suite == 'ui' }}
+        shell: bash
+        run: |
+          cd desktop
+          node scripts/test-browser-fullscreen.mjs
+          bun run test:browser-playback
+          bun run test:browser-page-capture
+          bun run test:browser-recording
+          bun run test:browser-assistant-bridge
+          bun run test:browser-webview-presentation
+  fixture-installer:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-087-dec30' && inputs.suite == 'windows'
+    name: Produce a disposable Windows upgrade test package
+    runs-on: windows-2025
+    timeout-minutes: 28
+    steps:
+      - name: Validate source identity
+        shell: bash
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - name: Check out isolated review source
+        uses: actions/checkout@v6
+        with:
+          repository: elsondev2/zyra
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify checked out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.22.0'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-dotnet@v5
+        if: runner.os == 'Windows'
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install isolated root dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
+      - name: Install isolated Desktop dependencies
+        run: npm --prefix desktop ci --no-audit --no-fund --prefer-offline
+      - name: Compile assisted package and verify resources
+        shell: bash
+        env:
+          ZYRA_EXPECT_SIGNED: '0'
+        run: |
+          python -m pip install --disable-pip-version-check Pillow==11.3.0
+          npm --prefix desktop run brand:release-assets
+          npm --prefix desktop run release:package -- --platform=windows
+          sha256sum desktop/dist/releases/v0.8.7/windows/upload/Zyra-Desktop-0.8.7-Windows-x64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: disposable-upgrade-package
+          path: desktop/dist/releases/v0.8.7/windows/upload/Zyra-Desktop-0.8.7-Windows-x64.exe
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+  installation:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-087-dec30' && inputs.suite == 'native'
+    name: Real Windows ${{ matrix.scope }} ${{ matrix.action }} upgrade
+    permissions:
+      actions: read
+      contents: read
+    runs-on: windows-2025
+    timeout-minutes: 19
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - scope: machine
+            action: automatic
+          - scope: user
+            action: automatic
+          - scope: machine
+            action: external
+          - scope: machine
+            action: reinstall
+          - scope: machine
+            action: repair
+          - scope: machine
+            action: timeout
+          - scope: machine
+            action: retry
+    steps:
+      - name: Validate source identity
+        shell: bash
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - name: Check out isolated review source
+        uses: actions/checkout@v6
+        with:
+          repository: elsondev2/zyra
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify checked out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.22.0'
+      - name: Load scoped review scripts only
+        shell: bash
+        run: |
+          git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git archive "$GITHUB_SHA" .github/review | tar -xf -
+      - name: Check isolated artifact identity
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$SHA" = "052acbb74a9586c3ec6d1ceaf882ba8491308b56"
+          gh api "repos/elsondev2/zyra/actions/runs/52646789964" | jq -e '.head_sha == "953ca6c5c212e937bb95cc568de11cde3b13b4d2" and .event == "workflow_dispatch" and .conclusion == "success" and .head_branch == "checks/zyra-087-dec30"'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52646789964
+          name: disposable-upgrade-package
+          path: ${{ runner.temp }}/payload
+      - name: Check SHA-256 and verify on the original install
+        shell: pwsh
+        env:
+          TEST_SCOPE: ${{ matrix.scope }}
+          TEST_ACTION: ${{ matrix.action }}
+        run: |
+          $payload = Join-Path $env:RUNNER_TEMP 'payload'
+          $target = 'Zyra-Desktop-0.8.7-Windows-x64.exe'
+          $installers = @(Get-ChildItem -LiteralPath $payload -Filter $target -File -Recurse)
+          if ($installers.Count -ne 1 -or (Get-FileHash -LiteralPath $installers[0].FullName).Hash -ne '326a0bf817702f3e365550540a6738e6cb392e567c8bc1504d2e5b92e2591e0c') {throw 'Bad Windows package'}
+          if ($installers[0].DirectoryName -ne $payload) { Copy-Item -LiteralPath $installers[0].FullName -Destination (Join-Path $payload $target) }
+          ./.github/review/hosted-upgrade.ps1 -Scope $env:TEST_SCOPE -Action $env:TEST_ACTION
+  visuals:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-087-dec30' && inputs.suite == 'verify'
+    name: Desktop projection, UI and layout checks
+    runs-on: windows-2025
+    timeout-minutes: 18
+    steps:
+      - name: Validate source identity
+        shell: bash
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - name: Check out isolated review source
+        uses: actions/checkout@v6
+        with:
+          repository: elsondev2/zyra
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify checked out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.22.0'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-dotnet@v5
+        if: runner.os == 'Windows'
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install isolated root dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
+      - name: Install isolated Desktop dependencies
+        run: npm --prefix desktop ci --no-audit --no-fund --prefer-offline
+      - name: Load scoped review scripts only
+        shell: bash
+        run: |
+          git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git archive "$GITHUB_SHA" .github/review | tar -xf -
+      - name: Reopen direct and peer inputs in the real renderer
+        shell: bash
+        run: |
+          cd desktop
+          bun run test:assistant-canonical-review
+          bun run test:assistant-thread-collaboration
+      - name: Inspect two sizes of the production components using isolated fixtures
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cp .github/review/screens.mjs desktop/scripts/inspect-087.mjs
+          cd desktop
+          node scripts/inspect-087.mjs
+      - name: Keep only synthetic UI evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          path: ${{ runner.temp }}/zyra-screens/*.png
+          name: synthetic-screens
+          retention-days: 4
+          if-no-files-found: error
