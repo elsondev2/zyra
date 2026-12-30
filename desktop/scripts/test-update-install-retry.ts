@@ -11,7 +11,7 @@ import { createInstallerRequests } from '../src/main/update/installer-requests'
 // Production manager + actual before-quit coordinator, with only the Electron
 // event loop and service boundaries replaced. Never launch an app or installer.
 const manager = ts.createSourceFile('manager.ts', readFileSync(resolve(import.meta.dir, '../src/main/update/manager.ts'), 'utf8'), ts.ScriptTarget.Latest, true)
-const names = new Set(['installerFlag', 'releaseInstallationResources', 'isUpdateQuitScheduled', 'shouldAbortUpdateQuit', 'cancelPendingAppInstallation', 'hasCurrentManualInstallerRequest', 'receiveInstallerUpdateRequest', 'preflightAppUpdate', 'installAppUpdate', 'installPreflight'])
+const names = new Set(['installerFlag', 'clearMatchingFlags', 'releaseInstallationResources', 'isUpdateQuitScheduled', 'shouldAbortUpdateQuit', 'cancelPendingAppInstallation', 'hasCurrentManualInstallerRequest', 'receiveInstallerUpdateRequest', 'preflightAppUpdate', 'installAppUpdate', 'installPreflight'])
 const selected = manager.statements.filter(node => ts.isFunctionDeclaration(node) ? names.has(node.name?.text || '') : ts.isVariableStatement(node) && node.declarationList.declarations.some(declaration => names.has(declaration.name.getText(manager))))
 assert.equal(selected.length, names.size)
 const output = ts.transpileModule(selected.map(node => node.getText(manager)).join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText
@@ -42,7 +42,8 @@ try {
     let visible = true
     const stages: string[] = []
     const context: Record<string, any> = {
-        exports: {}, app, createInstallPreflight, createInstallerRequests, join, mkdirSync, writeFileSync, rmSync,
+        exports: {}, app, createInstallPreflight, createInstallerRequests, join, mkdirSync, readFileSync, writeFileSync, rmSync,
+        recovery: { recovering: () => false },
         installerRequests: null, installRelease: null, installVersion: null, installOperationId: '', readyOnQuit: null,
         abortUpdateQuit: false, installQuitScheduled: false, isInstallingUpdate: false,
         updateState: { enabled: false, status: 'idle' }, updaterConfigured: false, autoUpdaterRef: null,
