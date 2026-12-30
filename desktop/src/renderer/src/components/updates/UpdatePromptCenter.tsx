@@ -90,6 +90,9 @@ function InstalledVersion({ version }: { version: string }) {
 }
 
 function resolveUpdateDescription(updateState: DevScopeUpdateState): string {
+    if (updateState.installationRecovery === 'waiting') return 'Waiting for the installer to close and checking the installed files.'
+    if (updateState.installationRecovery === 'repair') return 'Zyra could not verify the previous installation. Run the installer again to repair it before starting the agent.'
+    if (updateState.installationRecovery === 'available') return 'The update didn’t finish. Zyra verified your previous installation. Resume the agent to return to your chats.'
     switch (updateState.status) {
         case 'disabled':
             return preview ? 'Preview builds skip automatic updates. Install the next preview manually.'
@@ -142,6 +145,7 @@ function UpdateActionRow() {
     const {
         updateState,
         pendingAction,
+        resumePreviousAgent,
         checkForUpdates,
         downloadUpdate,
         installUpdate,
@@ -153,6 +157,13 @@ function UpdateActionRow() {
     if (!updateState) return null
 
     const isBusy = pendingAction !== null
+    if (updateState.installationRecovery === 'available') {
+        return <button type="button" disabled={isBusy} onClick={() => { void resumePreviousAgent() }} className={updateActionPrimary}>
+            {isBusy ? 'Resuming…' : 'Resume agent'}
+        </button>
+    }
+    if (updateState.installationRecovery === 'waiting') return <span className={updateActionSecondary}>Verifying installation…</span>
+    if (updateState.installationRecovery === 'repair') return <ExternalReleaseButton href={updateState.releasePageUrl} label="View releases" />
 
     switch (updateState.status) {
         case 'disabled':
@@ -388,7 +399,7 @@ export function UpdatePromptCenter() {
         </div>
     ) : null
 
-    const successToast = updateSuccessToast ? (
+    const successToast = updateSuccessToast && !updateState.installationRecovery ? (
         <div
             className={cn(
                 'fixed bottom-4 right-4 z-[145] w-full max-w-sm rounded-xl border border-emerald-400/20 bg-sparkle-card/95 p-3 shadow-2xl backdrop-blur-xl transition-all duration-150',

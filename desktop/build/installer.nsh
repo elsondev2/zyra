@@ -1,7 +1,51 @@
 !include "WinMessages.nsh"
 !include "${PROJECT_DIR}\build\terminal-command.nsh"
 !include "${PROJECT_DIR}\build\accessory-shortcuts.nsh"
+!define ZYRA_ASSISTED_HANDOFF
 !include "${PROJECT_DIR}\build\agent-update-handoff.nsh"
+; An in-app update has already selected the registered installation. Keep
+; that scope through the assistant, including the UAC child for HKLM.
+!macro customInstallMode
+  ${If} ${isUpdated}
+    ${If} $installMode == "all"
+      StrCpy $isForceMachineInstall "1"
+    ${Else}
+      StrCpy $isForceCurrentInstall "1"
+    ${EndIf}
+  ${EndIf}
+!macroend
+; Assisted installers usually wait at the final checkbox. A confirmed,
+; successful in-app update already requested a restart. Keep progress visible
+; and use the normal non-elevated launch path once the files are installed.
+!macro customFinishPage
+  Function ZyraLaunchInstalledDesktop
+    StrCpy $1 ""
+    ${If} ${isUpdated}
+      StrCpy $1 "--updated"
+    ${EndIf}
+    ${StdUtils.ExecShellAsUser} $0 "$launchLink" "open" "$1"
+  FunctionEnd
+
+  Function ZyraFinishApprovedUpdate
+    ${If} $ZyraAgentUpdateConfirmed == 1
+    ${AndIf} $ZyraAgentUpdateCompleted == 1
+    ${AndIf} ${isUpdated}
+    ${AndIf} ${isForceRun}
+    ${AndIfNot} ${Silent}
+      HideWindow
+      Call ZyraLaunchInstalledDesktop
+      Abort ; Skip the finish page only. Silent mode launches via installSection.
+    ${EndIf}
+  FunctionEnd
+
+  !ifndef HIDE_RUN_AFTER_FINISH
+    !define MUI_FINISHPAGE_RUN
+    !define MUI_FINISHPAGE_RUN_FUNCTION "ZyraLaunchInstalledDesktop"
+  !endif
+  !define MUI_PAGE_CUSTOMFUNCTION_PRE ZyraFinishApprovedUpdate
+  !insertmacro MUI_PAGE_FINISH
+!macroend
+
 !macro customInit
   !insertmacro ZyraPrepareAgentUpdate
 !macroend
