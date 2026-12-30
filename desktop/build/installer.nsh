@@ -1,7 +1,19 @@
 !include "WinMessages.nsh"
 !include "${PROJECT_DIR}\build\terminal-command.nsh"
 !include "${PROJECT_DIR}\build\accessory-shortcuts.nsh"
+!define ZYRA_ASSISTED_HANDOFF
 !include "${PROJECT_DIR}\build\agent-update-handoff.nsh"
+; An in-app update has already selected the registered installation. Keep
+; that scope through the assistant, including the UAC child for HKLM.
+!macro customInstallMode
+  ${If} ${isUpdated}
+    ${If} $installMode == "all"
+      StrCpy $isForceMachineInstall "1"
+    ${Else}
+      StrCpy $isForceCurrentInstall "1"
+    ${EndIf}
+  ${EndIf}
+!macroend
 !macro customInit
   !insertmacro ZyraPrepareAgentUpdate
 !macroend

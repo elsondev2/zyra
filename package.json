@@ -1,6 +1,6 @@
 {
   "name": "zyra",
-  "version": "0.8.6",
+  "version": "0.8.7",
   "private": true,
   "description": "Local Zyra coding assistant CLI.",
   "type": "module",
