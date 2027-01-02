@@ -1,79 +1,230 @@
-name: Helper quick checks
-run-name: Quick checks ${{ inputs.source_sha }}
+name: Zyra 0.9.0 review
+run-name: Review 0.9.0 ${{ inputs.source_sha }} ${{ inputs.suite }}
 on:
   workflow_dispatch:
     inputs:
-      source_repository:
-        description: Public source repository
-        required: true
-        default: justelson/zyra
-        type: string
       source_sha:
-        description: Exact source commit
+        description: Exact source tree to review
+        type: string
         required: true
-        type: string
-      source_pr:
-        description: Original PR number for superseded quick-check cancellation
-        type: string
-      desktop_checks:
-        description: Include Desktop dependencies, typecheck and leaf contracts
-        type: boolean
-        default: true
+      suite:
+        description: Isolated checks
+        type: choice
+        required: true
+        options: [contracts]
 permissions:
   contents: read
-concurrency:
-  group: quick-${{ inputs.source_repository }}-${{ inputs.source_pr || 'manual' }}
-  cancel-in-progress: true
+env:
+  SHA: ${{ inputs.source_sha }}
+  NODE_OPTIONS: --max-old-space-size=6144
 jobs:
-  quick:
+  linux:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-090-jan01' && inputs.suite == 'contracts'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    env:
-      SOURCE_REPOSITORY: ${{ inputs.source_repository }}
-      SOURCE_SHA: ${{ inputs.source_sha }}
+    name: Repository and types
+    timeout-minutes: 55
     steps:
-      - name: Validate source request
-        env:
-          ALLOWED_SOURCE: ${{ vars.ZYRA_SOURCE_REPOSITORY || 'justelson/zyra' }}
-        run: |
-          test "$SOURCE_REPOSITORY" = "$ALLOWED_SOURCE"
-          test "$GITHUB_REPOSITORY" != "$ALLOWED_SOURCE"
-          [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
-      - name: Check out exact source
-        uses: actions/checkout@v4
+      - name: Validate source identity
+        shell: bash
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - name: Check out isolated review source
+        uses: actions/checkout@v6
         with:
-          repository: ${{ inputs.source_repository }}
+          repository: justelson/zyra
           ref: ${{ inputs.source_sha }}
-          fetch-depth: 2
           persist-credentials: false
-      - name: Verify checkout identity
-        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-      - uses: actions/setup-node@v4
+          fetch-depth: 2
+      - name: Verify checked out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-node@v6
         with:
           node-version: '22.22.0'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.9
-      - name: Install core test dependencies
-        run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Install Desktop test dependencies
-        if: inputs.desktop_checks
-        run: npm --prefix desktop ci --no-audit --no-fund
-      - name: Quick core regression checks
-        run: npm run check:quick
-      - name: Desktop type contracts
-        if: inputs.desktop_checks
-        run: npm --prefix desktop run typecheck
-      - name: Available Desktop leaf contracts
-        if: inputs.desktop_checks
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-dotnet@v4
+        if: runner.os == 'Windows'
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install isolated root dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
+      - name: Install isolated Desktop dependencies
+        run: npm --prefix desktop ci --no-audit --no-fund --prefer-offline
+      - name: Prepare Linux Electron sandbox helper and virtual display
+        shell: bash
         run: |
-          for target in test-preview-identity.ts test-assistant-agent-conversations.ts test-assistant-live-end-alignment.ts; do
-            if test -f "desktop/scripts/$target"; then bun "desktop/scripts/$target"; else echo "Source revision has no $target target"; fi
-          done
-      - name: Privacy and patch checks
-        run: npm run privacy-check && git diff --check "$SOURCE_SHA^" "$SOURCE_SHA"
-      - name: Explain check scope
+          test -f desktop/node_modules/electron/dist/chrome-sandbox
+          sudo chown root:root desktop/node_modules/electron/dist/chrome-sandbox
+          sudo chmod 4755 desktop/node_modules/electron/dist/chrome-sandbox
+          command -v xvfb-run >/dev/null 2>&1 || { echo 'xvfb-run is required on the Ubuntu release runner' >&2; exit 1; }
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y gnome-keyring libsecret-1-0 libglib2.0-bin
+          command -v dbus-run-session
+      - name: Check privacy, version and licenses
+        if: ${{ !cancelled() }}
+        shell: bash
         run: |
-          echo '## Quick source checks' >> "$GITHUB_STEP_SUMMARY"
-          echo "Source: \`$SOURCE_SHA\`" >> "$GITHUB_STEP_SUMMARY"
-          echo 'Syntax, fast core regressions, privacy and selected Desktop contracts. No installer, native matrix or full Desktop acceptance. Request full checks for broader verification.' >> "$GITHUB_STEP_SUMMARY"
+          git diff --check HEAD^ HEAD
+          npm run privacy-check
+          npm run licenses:check
+          node bin/zyra.mjs --version
+          node desktop/scripts/release/preflight.mjs --mode=contract --expected-version=0.9.0
+          npm --prefix desktop run test:release-infra
+      - name: Check TypeScript for Desktop
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          npm --prefix desktop run typecheck
+      - name: Check TypeScript for browser runtime
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          npm --prefix desktop run typecheck:browser-runtime
+      - name: Run repository release checks
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          dbus-run-session -- xvfb-run -a --server-args="-screen 0 1920x1080x24" bash desktop/scripts/release/linux-native-test-session.sh npm run check
+  windows:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-090-jan01' && inputs.suite == 'contracts'
+    name: Windows ${{ matrix.area }}
+    runs-on: windows-2025
+    timeout-minutes: 47
+    strategy:
+      fail-fast: false
+      matrix:
+        area: [runtime, providers, memory, browser, interface]
+    steps:
+      - name: Validate source identity
+        shell: bash
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - name: Check out isolated review source
+        uses: actions/checkout@v6
+        with:
+          repository: justelson/zyra
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify checked out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.22.0'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-dotnet@v4
+        if: runner.os == 'Windows'
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install isolated root dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
+      - name: Install isolated Desktop dependencies
+        run: npm --prefix desktop ci --no-audit --no-fund --prefer-offline
+      - name: Streaming, memory pressure and persistent index
+        if: ${{ !cancelled() && matrix.area == 'runtime' }}
+        shell: bash
+        run: |
+          node scripts/test-bridge-stream-efficiency.mjs
+          node scripts/test-session-resource-coordinator.mjs
+          node scripts/test-index-incremental.mjs
+          node scripts/test-zyra-chat-index.mjs
+      - name: Display changes across installations
+        if: ${{ !cancelled() && matrix.area == 'runtime' }}
+        shell: bash
+        run: |
+          npm run test:shared-chat-display
+          node scripts/test-chat-attention.mjs
+          node scripts/test-chat-catalog-file-locks.mjs
+          node scripts/test-chat-title-tool.mjs
+          cd desktop
+          bun run test:assistant-settlement
+          bun run test:assistant-work-context
+      - name: Offline native protocols and loopback SDK
+        if: ${{ !cancelled() && matrix.area == 'providers' }}
+        shell: bash
+        run: |
+          npm run test:provider-connections
+          npm run test:claude-code
+          npm run test:local-agents
+          npm run test:bridge-startup-catalog
+          npm run test:model-reasoning
+      - name: Provider UI and account boundaries
+        if: ${{ !cancelled() && matrix.area == 'providers' }}
+        shell: bash
+        run: |
+          cd desktop
+          bun run test:onboarding
+          bun run test:claude-code
+          bun run test:reasoning-options
+          bun scripts/test-provider-directory.ts
+          bun run test:settings-redistribution
+          bun run test:settings-disclosures-providers
+      - name: Evidence, quota, notes, deletion and cross-chat recall
+        if: ${{ !cancelled() && matrix.area == 'memory' }}
+        shell: bash
+        run: |
+          npm run test:memory-quality
+          npm run test:memory-quota
+          npm run test:memory-models
+          npm run test:memory-roundtrip
+          npm run test:prompt-memory
+          npm run test:memory-idle
+      - name: Memory controls and model selection
+        if: ${{ !cancelled() && matrix.area == 'memory' }}
+        shell: bash
+        run: |
+          cd desktop
+          bun run test:memory-chat
+          bun run test:memory-overview
+      - name: Keyboard, extensions and isolated site permissions
+        if: ${{ !cancelled() && matrix.area == 'browser' }}
+        shell: bash
+        run: |
+          cd desktop
+          bun run test:browser-page-focus
+          bun run test:browser-extension-profile
+          bun run test:browser-site-permissions
+      - name: Images, video, playback and capture fixtures
+        if: ${{ !cancelled() && matrix.area == 'browser' }}
+        shell: bash
+        run: |
+          cd desktop
+          bun run test:browser-media-actions
+          bun run test:browser-playback
+          bun run test:browser-recording
+          bun run test:browser-webview-presentation
+      - name: Sidebar, interface editing, timeline actions
+        if: ${{ !cancelled() && matrix.area == 'interface' }}
+        shell: bash
+        run: |
+          cd desktop
+          bun run test:agent-ui-edits
+          bun run test:assistant-row-hover-actions
+          bun scripts/test-action-batch-clock.tsx
+          bun run test:action-batch
+      - name: Explorer and thumbnails
+        if: ${{ !cancelled() && matrix.area == 'interface' }}
+        shell: bash
+        run: |
+          cd desktop
+          bun scripts/test-local-file-protocol.ts
+          bun scripts/test-assistant-inspector-explorer.ts
+          bun run test:file-preview-performance
+          bun run test:explorer-thumbnail-scroll
