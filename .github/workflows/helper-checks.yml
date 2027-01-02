@@ -1,79 +1,90 @@
-name: Helper quick checks
-run-name: Quick checks ${{ inputs.source_sha }}
+name: Zyra 0.9.0 review
+run-name: Review 0.9.0 ${{ inputs.source_sha }} ${{ inputs.suite }}
 on:
   workflow_dispatch:
     inputs:
-      source_repository:
-        description: Public source repository
-        required: true
-        default: justelson/zyra
-        type: string
       source_sha:
-        description: Exact source commit
+        description: Exact source tree to review
+        type: string
         required: true
-        type: string
-      source_pr:
-        description: Original PR number for superseded quick-check cancellation
-        type: string
-      desktop_checks:
-        description: Include Desktop dependencies, typecheck and leaf contracts
-        type: boolean
-        default: true
+      suite:
+        description: Isolated checks
+        type: choice
+        required: true
+        options: [bundle]
 permissions:
   contents: read
-concurrency:
-  group: quick-${{ inputs.source_repository }}-${{ inputs.source_pr || 'manual' }}
-  cancel-in-progress: true
+env:
+  SHA: ${{ inputs.source_sha }}
+  NODE_OPTIONS: --max-old-space-size=6144
 jobs:
-  quick:
+  bundle:
+    if: github.repository == 'elsondev2/zyra' && github.ref == 'refs/heads/checks/zyra-090-digests-fc81cdaa9b64' && inputs.suite == 'bundle'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    env:
-      SOURCE_REPOSITORY: ${{ inputs.source_repository }}
-      SOURCE_SHA: ${{ inputs.source_sha }}
+    name: Independently read the complete ZIP and all 15 release files
+    permissions:
+      actions: read
+      contents: read
+    timeout-minutes: 13
     steps:
-      - name: Validate source request
+      - name: Validate the release artifact and calculate each part for transfer
         env:
-          ALLOWED_SOURCE: ${{ vars.ZYRA_SOURCE_REPOSITORY || 'justelson/zyra' }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
         run: |
-          test "$SOURCE_REPOSITORY" = "$ALLOWED_SOURCE"
-          test "$GITHUB_REPOSITORY" != "$ALLOWED_SOURCE"
-          [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
-      - name: Check out exact source
-        uses: actions/checkout@v4
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          test "$RUNNER_ENVIRONMENT" = 'github-hosted'
+          test "$SHA" = "fc81cdaa9b64a1a55446b6e1c08f4e1ce07917d2"
+          base=repos/elsondev2/zyra/actions/runs/53229378984
+          gh api "$base" | jq -e --arg sha "$SHA" '.head_sha==$sha and .event=="workflow_dispatch" and .head_branch=="master" and .path==".github/workflows/desktop-release.yml"'
+          gh api "$base/jobs?per_page=100" | jq -e --arg sha "$SHA" 'any(.jobs[]; .name=="Assemble and verify release assets" and .head_sha==$sha and .conclusion=="success")'
+          gh api "$base/artifacts?per_page=100" | jq -e --arg sha "$SHA" '[.artifacts[] | select(.workflow_run.head_sha==$sha and (.expired|not) and .name=="zyra-desktop-0.9.0-all-platforms") | {id,name,size_in_bytes,digest}]|if length==1 then .[0] else error("Ambiguous artifact") end' > identity.json
+          a="$(jq -er '.id' identity.json)"
+          test "$a" -gt 0
+          gh api "repos/elsondev2/zyra/actions/artifacts/$a/zip" > archive.zip
+          python3 - <<'PY'
+          import pathlib, os, json, hashlib, base64, re, zipfile
+          info=json.loads(pathlib.Path('identity.json').read_bytes())
+          z=pathlib.Path('archive.zip')
+          assert z.stat().st_size==info['size_in_bytes']
+          with z.open('rb') as f:
+              assert info['digest']=='sha256:'+hashlib.file_digest(f,'sha256').hexdigest()
+          files={}
+          sums=''
+          with zipfile.ZipFile(z) as f:
+              assert len(f.filelist)==15 and sum(a.file_size for a in f.filelist)<10*2**30
+              for a in f.filelist:
+                  name=a.filename
+                  assert 0<a.file_size<2**31 and name not in files and re.fullmatch(r'[a-zA-Z0-9._-]+',name)
+                  h=hashlib.sha256()
+                  updater=hashlib.sha512()
+                  blocks=[]
+                  size=0
+                  with f.open(a) as stream:
+                      while buf:=stream.read(2**20):
+                          size+=len(buf)
+                          h.update(buf)
+                          updater.update(buf)
+                          blocks.append(hashlib.sha256(buf).hexdigest())
+                          if name=='SHA256SUMS':
+                              assert size<2**20
+                              sums+=buf.decode()
+                  assert a.file_size==size
+                  files[name]=dict(name=name,size=size,digest='sha256:'+h.hexdigest(),sha512=base64.b64encode(updater.digest()).decode(),blocks=blocks)
+                  print(h.hexdigest(),size,name,flush=True)
+          observed=set()
+          for line in sums.strip().splitlines():
+              digest,name=re.fullmatch(r'([0-9a-f]{64})\s+\*?([A-Za-z0-9._-]+)',line).groups()
+              assert name not in observed and files[name]['digest']=='sha256:'+digest
+              observed.add(name)
+          assert observed==set(files)-{'SHA256SUMS'}
+          result=dict(artifact=info,source=os.environ['SHA'],review=os.environ['GITHUB_SHA'],job=os.environ['GITHUB_RUN_ID'],run='53229378984',files=files)
+          pathlib.Path('verification.json').write_text(json.dumps(result))
+          PY
+      - uses: actions/upload-artifact@v4
         with:
-          repository: ${{ inputs.source_repository }}
-          ref: ${{ inputs.source_sha }}
-          fetch-depth: 2
-          persist-credentials: false
-      - name: Verify checkout identity
-        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22.22.0'
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.3.9
-      - name: Install core test dependencies
-        run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Install Desktop test dependencies
-        if: inputs.desktop_checks
-        run: npm --prefix desktop ci --no-audit --no-fund
-      - name: Quick core regression checks
-        run: npm run check:quick
-      - name: Desktop type contracts
-        if: inputs.desktop_checks
-        run: npm --prefix desktop run typecheck
-      - name: Available Desktop leaf contracts
-        if: inputs.desktop_checks
-        run: |
-          for target in test-preview-identity.ts test-assistant-agent-conversations.ts test-assistant-live-end-alignment.ts; do
-            if test -f "desktop/scripts/$target"; then bun "desktop/scripts/$target"; else echo "Source revision has no $target target"; fi
-          done
-      - name: Privacy and patch checks
-        run: npm run privacy-check && git diff --check "$SOURCE_SHA^" "$SOURCE_SHA"
-      - name: Explain check scope
-        run: |
-          echo '## Quick source checks' >> "$GITHUB_STEP_SUMMARY"
-          echo "Source: \`$SOURCE_SHA\`" >> "$GITHUB_STEP_SUMMARY"
-          echo 'Syntax, fast core regressions, privacy and selected Desktop contracts. No installer, native matrix or full Desktop acceptance. Request full checks for broader verification.' >> "$GITHUB_STEP_SUMMARY"
+          name: zyra-090-cloud-digests
+          path: ${{ runner.temp }}/verification.json
+          retention-days: 3
+          if-no-files-found: error
